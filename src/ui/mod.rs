@@ -10,19 +10,21 @@ use crate::ui::graph::{draw_node_graph, GraphState};
 use crate::ui::picker::{draw_process_picker, ProcessPickerState};
 use crate::ui::settings::{draw_settings_contents, run_driver_script, SettingsState};
 use egui::{Color32, FontData, FontDefinitions, FontFamily, Pos2, RichText, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
+use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub const POPUP_W: f32 = 820.0;
 pub const POPUP_H: f32 = 540.0;
 
-/// Compute bottom-right popup position directly above the Windows taskbar using SPI_GETWORKAREA.
-pub fn compute_popup_position() -> Pos2 {
+/// Compute bottom-right popup position in logical points directly above the Windows taskbar.
+pub fn compute_popup_position(scale: f32) -> Pos2 {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     };
 
+    let s = if scale > 0.25 { scale } else { 1.0 };
     unsafe {
         let mut rect = RECT::default();
         let ok = SystemParametersInfoW(
@@ -32,12 +34,16 @@ pub fn compute_popup_position() -> Pos2 {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         );
         if ok.is_ok() {
-            let x = (rect.right as f32 - POPUP_W - 12.0).max(rect.left as f32 + 8.0);
-            let y = (rect.bottom as f32 - POPUP_H - 10.0).max(rect.top as f32 + 8.0);
+            let work_left = rect.left as f32 / s;
+            let work_top = rect.top as f32 / s;
+            let work_right = rect.right as f32 / s;
+            let work_bottom = rect.bottom as f32 / s;
+            let x = (work_right - POPUP_W - 12.0).max(work_left + 8.0);
+            let y = (work_bottom - POPUP_H - 10.0).max(work_top + 8.0);
             return Pos2::new(x, y);
         }
     }
-    Pos2::new(200.0, 140.0)
+    Pos2::new(120.0, 100.0)
 }
 
 pub fn install_cyrillic_fonts(ctx: &egui::Context) {
@@ -91,19 +97,52 @@ pub struct SoundRouterApp {
 }
 
 impl SoundRouterApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        start_minimized: bool,
+        show_event_raw: isize,
+    ) -> Self {
         install_cyrillic_fonts(&cc.egui_ctx);
 
         let config = AppConfig::load();
         apply_theme(&cc.egui_ctx, config.theme);
 
         let engine = AudioEngine::start(config.clone());
-        let tray = TrayController::create().ok();
+        let tray_queue = Arc::new(Mutex::new(Vec::<TrayAction>::new()));
+        let tray = TrayController::create(cc.egui_ctx.clone(), tray_queue.clone()).ok();
         let mut hotkeys = HotkeyRuntime::new();
         hotkeys.sync_bindings(&config.hotkeys);
 
+        // Listen for second-instance launch signals so re-running tunet.exe opens this popup
+        if show_event_raw != 0 {
+            let q = tray_queue.clone();
+            let c = cc.egui_ctx.clone();
+            std::thread::Builder::new()
+                .name("single-instance-listener".into())
+                .spawn(move || {
+                    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+                    use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+                    let handle = HANDLE(show_event_raw as *mut _);
+                    loop {
+                        let res = unsafe { WaitForSingleObject(handle, INFINITE) };
+                        if res == WAIT_OBJECT_0 {
+                            q.lock().push(TrayAction::ShowPopup);
+                            c.send_viewport_cmd(ViewportCommand::Visible(true));
+                            c.request_repaint();
+                        } else {
+                            break;
+                        }
+                    }
+                })
+                .ok();
+        }
+
         if start_minimized {
             cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        } else {
+            let pos = compute_popup_position(cc.egui_ctx.pixels_per_point());
+            cc.egui_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
 
         let show_first_run_driver_prompt = !config.driver_prompt_shown;
@@ -154,7 +193,7 @@ impl SoundRouterApp {
     fn show_popup(&mut self, ctx: &egui::Context, visible: bool) {
         self.popup_visible = visible;
         if visible {
-            let pos = compute_popup_position();
+            let pos = compute_popup_position(ctx.pixels_per_point());
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -187,14 +226,20 @@ impl eframe::App for SoundRouterApp {
 
         // Poll tray icon actions
         if let Some(ref tray) = self.tray {
-            for action in tray.poll_actions() {
+            for action in tray.drain_actions() {
                 match action {
                     TrayAction::TogglePopup => {
                         let next = !self.popup_visible;
                         self.show_popup(ctx, next);
                     }
+                    TrayAction::ShowPopup => {
+                        self.show_popup(ctx, true);
+                    }
                     TrayAction::OpenSettings => {
                         self.settings_state.open = true;
+                        if !self.popup_visible {
+                            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                        }
                     }
                     TrayAction::Quit => {
                         self.quitting = true;

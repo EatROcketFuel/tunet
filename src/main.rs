@@ -9,12 +9,39 @@ mod ui;
 
 use crate::ui::{compute_popup_position, SoundRouterApp, POPUP_H, POPUP_W};
 use egui::{Vec2, ViewportBuilder};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
 
+    // Single-instance guard: if Tunet is already running, signal it to open its popup and exit
+    let mutex_name: Vec<u16> = "Local\\Tunet_SingleInstance_Mutex_v1\0"
+        .encode_utf16()
+        .collect();
+    let event_name: Vec<u16> = "Local\\Tunet_ShowPopup_Event_v1\0"
+        .encode_utf16()
+        .collect();
+
+    let (_mutex_guard, show_event_raw) = unsafe {
+        let mutex = CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())).ok();
+        let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        let show_event = CreateEventW(None, false, false, PCWSTR(event_name.as_ptr())).ok();
+
+        if already_exists {
+            if let Some(ev) = show_event {
+                let _ = SetEvent(ev);
+            }
+            return Ok(());
+        }
+
+        let raw = show_event.map(|h| h.0 as isize).unwrap_or(0);
+        (mutex, raw)
+    };
+
     let start_minimized = std::env::args().any(|a| a == "--minimized");
-    let pos = compute_popup_position();
+    let pos = compute_popup_position(1.0);
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
@@ -29,8 +56,14 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "SoundRouter",
+        "Tunet",
         options,
-        Box::new(move |cc| Ok(Box::new(SoundRouterApp::new(cc, start_minimized)))),
+        Box::new(move |cc| {
+            Ok(Box::new(SoundRouterApp::new(
+                cc,
+                start_minimized,
+                show_event_raw,
+            )))
+        }),
     )
 }

@@ -1,34 +1,75 @@
+use egui::{Context, ViewportCommand};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     TogglePopup,
+    ShowPopup,
     OpenSettings,
     Quit,
 }
 
 pub struct TrayController {
     _tray: TrayIcon,
-    id_open: MenuId,
-    id_settings: MenuId,
-    id_quit: MenuId,
+    queue: Arc<Mutex<Vec<TrayAction>>>,
 }
 
 impl TrayController {
-    pub fn create() -> Result<Self, String> {
+    pub fn create(ctx: Context, queue: Arc<Mutex<Vec<TrayAction>>>) -> Result<Self, String> {
         let menu = Menu::new();
         let item_open = MenuItem::new("Открыть карту узлов", true, None);
         let item_settings = MenuItem::new("Настройки", true, None);
         let item_quit = MenuItem::new("Выход", true, None);
 
-        let id_open = item_open.id().clone();
-        let id_settings = item_settings.id().clone();
-        let id_quit = item_quit.id().clone();
+        let id_open: MenuId = item_open.id().clone();
+        let id_settings: MenuId = item_settings.id().clone();
+        let id_quit: MenuId = item_quit.id().clone();
 
         menu.append(&item_open).map_err(|e| e.to_string())?;
         menu.append(&item_settings).map_err(|e| e.to_string())?;
         menu.append(&item_quit).map_err(|e| e.to_string())?;
+
+        // Direct Win32 event handlers: fire immediately even while the egui window is hidden!
+        {
+            let q = queue.clone();
+            let c = ctx.clone();
+            TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = ev
+                {
+                    q.lock().push(TrayAction::TogglePopup);
+                    // Wake hidden window event loop immediately
+                    c.send_viewport_cmd(ViewportCommand::Visible(true));
+                    c.request_repaint();
+                }
+            }));
+        }
+
+        {
+            let q = queue.clone();
+            let c = ctx.clone();
+            MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+                if ev.id == id_open {
+                    q.lock().push(TrayAction::ShowPopup);
+                    c.send_viewport_cmd(ViewportCommand::Visible(true));
+                    c.request_repaint();
+                } else if ev.id == id_settings {
+                    q.lock().push(TrayAction::OpenSettings);
+                    c.send_viewport_cmd(ViewportCommand::Visible(true));
+                    c.request_repaint();
+                } else if ev.id == id_quit {
+                    q.lock().push(TrayAction::Quit);
+                    c.send_viewport_cmd(ViewportCommand::Visible(true));
+                    c.request_repaint();
+                }
+            }));
+        }
 
         let icon = build_app_icon();
 
@@ -40,39 +81,12 @@ impl TrayController {
             .build()
             .map_err(|e| e.to_string())?;
 
-        Ok(Self {
-            _tray: tray,
-            id_open,
-            id_settings,
-            id_quit,
-        })
+        Ok(Self { _tray: tray, queue })
     }
 
-    pub fn poll_actions(&self) -> Vec<TrayAction> {
-        let mut actions = Vec::new();
-
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = ev
-            {
-                actions.push(TrayAction::TogglePopup);
-            }
-        }
-
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == self.id_open {
-                actions.push(TrayAction::TogglePopup);
-            } else if ev.id == self.id_settings {
-                actions.push(TrayAction::OpenSettings);
-            } else if ev.id == self.id_quit {
-                actions.push(TrayAction::Quit);
-            }
-        }
-
-        actions
+    pub fn drain_actions(&self) -> Vec<TrayAction> {
+        let mut q = self.queue.lock();
+        std::mem::take(&mut *q)
     }
 }
 
