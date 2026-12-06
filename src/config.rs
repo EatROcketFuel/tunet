@@ -159,6 +159,8 @@ pub struct AppConfig {
     pub autostart: bool,
     #[serde(default)]
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub driver_prompt_shown: bool,
     pub nodes: Vec<ProcessNode>,
     pub connections: Vec<Connection>,
     pub hotkeys: Vec<HotkeyBinding>,
@@ -174,6 +176,7 @@ impl Default for AppConfig {
             global_limiter_enabled: true,
             autostart: false,
             theme: ThemeMode::Dark,
+            driver_prompt_shown: false,
             nodes: Vec::new(),
             connections: Vec::new(),
             hotkeys: Vec::new(),

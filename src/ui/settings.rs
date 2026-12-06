@@ -38,7 +38,7 @@ pub struct SettingsActions {
     pub hotkeys_changed: bool,
 }
 
-fn run_driver_script(script_name: &str) -> Result<(), String> {
+pub fn run_driver_script(script_name: &str) -> Result<(), String> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))

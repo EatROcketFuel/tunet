@@ -8,7 +8,7 @@ use crate::hotkeys::HotkeyRuntime;
 use crate::tray::{TrayAction, TrayController};
 use crate::ui::graph::{draw_node_graph, GraphState};
 use crate::ui::picker::{draw_process_picker, ProcessPickerState};
-use crate::ui::settings::{draw_settings_contents, SettingsState};
+use crate::ui::settings::{draw_settings_contents, run_driver_script, SettingsState};
 use egui::{Color32, FontData, FontDefinitions, FontFamily, Pos2, RichText, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,6 +86,8 @@ pub struct SoundRouterApp {
     popup_visible: bool,
     quitting: bool,
     applied_theme: Option<ThemeMode>,
+    show_first_run_driver_prompt: bool,
+    driver_prompt_error: Option<String>,
 }
 
 impl SoundRouterApp {
@@ -104,6 +106,8 @@ impl SoundRouterApp {
             cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
 
+        let show_first_run_driver_prompt = !config.driver_prompt_shown;
+
         Self {
             applied_theme: Some(config.theme),
             config,
@@ -115,6 +119,8 @@ impl SoundRouterApp {
             settings_state: SettingsState::default(),
             popup_visible: !start_minimized,
             quitting: false,
+            show_first_run_driver_prompt,
+            driver_prompt_error: None,
         }
     }
 
@@ -226,17 +232,6 @@ impl eframe::App for SoundRouterApp {
                             if ui.small_button("Скрыть").clicked() {
                                 self.show_popup(ctx, false);
                             }
-                            let theme_btn = match self.config.theme {
-                                ThemeMode::Dark => "Светлая тема",
-                                ThemeMode::Light => "Тёмная тема",
-                            };
-                            if ui.small_button(theme_btn).clicked() {
-                                self.config.theme = match self.config.theme {
-                                    ThemeMode::Dark => ThemeMode::Light,
-                                    ThemeMode::Light => ThemeMode::Dark,
-                                };
-                                self.commit_config();
-                            }
                         });
                     });
                 });
@@ -311,6 +306,52 @@ impl eframe::App for SoundRouterApp {
             // Process picker dialog
             if draw_process_picker(ctx, &mut self.config, &snap, &mut self.picker_state) {
                 self.commit_config();
+            }
+
+            // First-run driver installation prompt
+            if self.show_first_run_driver_prompt {
+                if snap.driver_cables_count > 0 {
+                    self.show_first_run_driver_prompt = false;
+                    self.config.driver_prompt_shown = true;
+                    self.commit_config();
+                } else {
+                    let mut dismiss = false;
+                    egui::Window::new("Установка драйвера Tunet")
+                        .collapsible(false)
+                        .resizable(false)
+                        .fixed_size([390.0, 175.0])
+                        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                        .show(ctx, |ui| {
+                            ui.label("Для передачи звука в микрофоны приложений нужен виртуальный аудиодрайвер Tunet (4 кабеля).");
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Потребуются права Администратора и перезагрузка ПК после установки.")
+                                    .small()
+                                    .weak(),
+                            );
+                            if let Some(ref err) = self.driver_prompt_error {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(err).small().color(Color32::from_rgb(239, 68, 68)));
+                            }
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Установить драйвер (Админ)").clicked() {
+                                    match run_driver_script("install_driver.bat") {
+                                        Ok(()) => dismiss = true,
+                                        Err(e) => self.driver_prompt_error = Some(e),
+                                    }
+                                }
+                                if ui.button("Позже").clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                    if dismiss {
+                        self.show_first_run_driver_prompt = false;
+                        self.config.driver_prompt_shown = true;
+                        self.commit_config();
+                    }
+                }
             }
         }
 
