@@ -1,0 +1,11 @@
+/target
+/driver/x64
+/driver/build
+/driver/*.cer
+/driver/*.pfx
+/driver/*.cat
+/driver/*.sys
+/driver/*.pdb
+/dist
+*.user
+*.log

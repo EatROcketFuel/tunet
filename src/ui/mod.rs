@@ -1,0 +1,359 @@
+pub mod graph;
+pub mod picker;
+pub mod settings;
+
+use crate::audio::AudioEngine;
+use crate::config::{AppConfig, HotkeyTarget, ThemeMode};
+use crate::hotkeys::HotkeyRuntime;
+use crate::tray::{TrayAction, TrayController};
+use crate::ui::graph::{draw_node_graph, GraphState};
+use crate::ui::picker::{draw_process_picker, ProcessPickerState};
+use crate::ui::settings::{draw_settings_contents, SettingsState};
+use egui::{Color32, FontData, FontDefinitions, FontFamily, Pos2, RichText, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const POPUP_W: f32 = 820.0;
+pub const POPUP_H: f32 = 540.0;
+
+/// Compute bottom-right popup position directly above the Windows taskbar using SPI_GETWORKAREA.
+pub fn compute_popup_position() -> Pos2 {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+
+    unsafe {
+        let mut rect = RECT::default();
+        let ok = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rect as *mut RECT as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        if ok.is_ok() {
+            let x = (rect.right as f32 - POPUP_W - 12.0).max(rect.left as f32 + 8.0);
+            let y = (rect.bottom as f32 - POPUP_H - 10.0).max(rect.top as f32 + 8.0);
+            return Pos2::new(x, y);
+        }
+    }
+    Pos2::new(200.0, 140.0)
+}
+
+pub fn install_cyrillic_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let candidates = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("win_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "win_ui".to_owned());
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push("win_ui".to_owned());
+            break;
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn apply_theme(ctx: &egui::Context, theme: ThemeMode) {
+    match theme {
+        ThemeMode::Dark => ctx.set_visuals(egui::Visuals::dark()),
+        ThemeMode::Light => ctx.set_visuals(egui::Visuals::light()),
+    }
+}
+
+pub struct SoundRouterApp {
+    config: AppConfig,
+    engine: AudioEngine,
+    tray: Option<TrayController>,
+    hotkeys: HotkeyRuntime,
+    graph_state: GraphState,
+    picker_state: ProcessPickerState,
+    settings_state: SettingsState,
+    popup_visible: bool,
+    quitting: bool,
+    applied_theme: Option<ThemeMode>,
+}
+
+impl SoundRouterApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
+        install_cyrillic_fonts(&cc.egui_ctx);
+
+        let config = AppConfig::load();
+        apply_theme(&cc.egui_ctx, config.theme);
+
+        let engine = AudioEngine::start(config.clone());
+        let tray = TrayController::create().ok();
+        let mut hotkeys = HotkeyRuntime::new();
+        hotkeys.sync_bindings(&config.hotkeys);
+
+        if start_minimized {
+            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+
+        Self {
+            applied_theme: Some(config.theme),
+            config,
+            engine,
+            tray,
+            hotkeys,
+            graph_state: GraphState::default(),
+            picker_state: ProcessPickerState::default(),
+            settings_state: SettingsState::default(),
+            popup_visible: !start_minimized,
+            quitting: false,
+        }
+    }
+
+    fn commit_config(&mut self) {
+        self.config.save();
+        self.engine.update_config(&self.config);
+    }
+
+    fn toggle_mute_target(&mut self, target: &HotkeyTarget) {
+        match target {
+            HotkeyTarget::AllNodes => {
+                let any_unmuted = self.config.nodes.iter().any(|n| !n.muted_except_mic);
+                let exes: Vec<String> = self.config.nodes.iter().map(|n| n.exe_name.clone()).collect();
+                for n in &mut self.config.nodes {
+                    n.muted_except_mic = any_unmuted;
+                }
+                for exe in exes {
+                    self.config.sync_node_to_profile_file(&exe);
+                }
+            }
+            HotkeyTarget::Node(exe) => {
+                if let Some(n) = self.config.nodes.iter_mut().find(|n| &n.exe_name == exe) {
+                    n.muted_except_mic = !n.muted_except_mic;
+                }
+                self.config.sync_node_to_profile_file(exe);
+            }
+        }
+        self.commit_config();
+    }
+
+    fn show_popup(&mut self, ctx: &egui::Context, visible: bool) {
+        self.popup_visible = visible;
+        if visible {
+            let pos = compute_popup_position();
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+    }
+}
+
+impl eframe::App for SoundRouterApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Keep polling tray + hotkeys + VU meters smoothly (~30Hz when visible, ~10Hz when hidden)
+        let repaint_ms = if self.popup_visible || self.settings_state.open {
+            33
+        } else {
+            100
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+
+        if self.applied_theme != Some(self.config.theme) {
+            apply_theme(ctx, self.config.theme);
+            self.applied_theme = Some(self.config.theme);
+        }
+
+        // Intercept window close button: hide to tray instead of exiting
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.show_popup(ctx, false);
+        }
+
+        // Poll tray icon actions
+        if let Some(ref tray) = self.tray {
+            for action in tray.poll_actions() {
+                match action {
+                    TrayAction::TogglePopup => {
+                        let next = !self.popup_visible;
+                        self.show_popup(ctx, next);
+                    }
+                    TrayAction::OpenSettings => {
+                        self.settings_state.open = true;
+                    }
+                    TrayAction::Quit => {
+                        self.quitting = true;
+                        self.engine.shutdown();
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Poll global hotkeys
+        let triggered = self.hotkeys.poll_triggered();
+        for target in triggered {
+            self.toggle_mute_target(&target);
+        }
+
+        let snap = self.engine.snapshot();
+
+        // Main popup window contents
+        if self.popup_visible {
+            // Top bar
+            egui::TopBottomPanel::top("top_bar")
+                .exact_height(34.0)
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.strong("Tunet");
+                        ui.separator();
+                        ui.label(
+                            RichText::new("ЛКМ по узлу — мьют кроме мик · ПКМ — громкость и конфиг")
+                                .small()
+                                .weak(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Скрыть").clicked() {
+                                self.show_popup(ctx, false);
+                            }
+                            let theme_btn = match self.config.theme {
+                                ThemeMode::Dark => "Светлая тема",
+                                ThemeMode::Light => "Тёмная тема",
+                            };
+                            if ui.small_button(theme_btn).clicked() {
+                                self.config.theme = match self.config.theme {
+                                    ThemeMode::Dark => ThemeMode::Light,
+                                    ThemeMode::Light => ThemeMode::Dark,
+                                };
+                                self.commit_config();
+                            }
+                        });
+                    });
+                });
+
+            // Bottom panel: process list + Add Process + Settings button
+            egui::TopBottomPanel::bottom("bottom_bar")
+                .exact_height(46.0)
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        if ui.button("+ Добавить процесс").clicked() {
+                            self.picker_state.open_and_refresh();
+                        }
+                        if ui.button("Настройки").clicked() {
+                            self.settings_state.open = true;
+                        }
+                        ui.separator();
+
+                        // Compact process list strip
+                        egui::ScrollArea::horizontal()
+                            .id_salt("process_strip")
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if self.config.nodes.is_empty() {
+                                        ui.label(
+                                            RichText::new("Нажмите «+ Добавить процесс», чтобы добавить программы на карту")
+                                                .small()
+                                                .weak(),
+                                        );
+                                    } else {
+                                        let mut toggle_exe = None;
+                                        for node in &self.config.nodes {
+                                            let running =
+                                                snap.active_processes.contains(&node.exe_name);
+                                            let col = if node.muted_except_mic {
+                                                Color32::from_rgb(239, 68, 68)
+                                            } else if running {
+                                                Color32::from_rgb(34, 197, 94)
+                                            } else {
+                                                Color32::from_rgb(148, 163, 184)
+                                            };
+                                            let label = RichText::new(&node.display_name)
+                                                .small()
+                                                .color(col);
+                                            if ui
+                                                .button(label)
+                                                .on_hover_text("Нажмите для быстрого мьюта входящих кроме физ. микрофона")
+                                                .clicked()
+                                            {
+                                                toggle_exe = Some(node.exe_name.clone());
+                                            }
+                                        }
+                                        if let Some(exe) = toggle_exe {
+                                            self.toggle_mute_target(&HotkeyTarget::Node(exe));
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                });
+
+            // Main central area: Node Graph Canvas (occupies most of the popup)
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.inner_margin(6.0))
+                .show(ctx, |ui| {
+                    let g_actions =
+                        draw_node_graph(ui, &mut self.config, &snap, &mut self.graph_state);
+                    if g_actions.config_changed {
+                        self.commit_config();
+                    }
+                });
+
+            // Process picker dialog
+            if draw_process_picker(ctx, &mut self.config, &snap, &mut self.picker_state) {
+                self.commit_config();
+            }
+        }
+
+        // Separate native OS Settings Window
+        if self.settings_state.open {
+            let mut close_settings = false;
+            let mut s_changed = false;
+            let mut hk_changed = false;
+
+            ctx.show_viewport_immediate(
+                ViewportId::from_hash_of("tunet_settings_window"),
+                ViewportBuilder::default()
+                    .with_title("Tunet — Настройки")
+                    .with_inner_size(Vec2::new(520.0, 500.0))
+                    .with_resizable(true)
+                    .with_always_on_top(),
+                |ctx, _class| {
+                    apply_theme(ctx, self.config.theme);
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        close_settings = true;
+                    }
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let s_actions = draw_settings_contents(
+                            ui,
+                            &mut self.config,
+                            &snap,
+                            &mut self.settings_state,
+                        );
+                        s_changed = s_actions.config_changed;
+                        hk_changed = s_actions.hotkeys_changed;
+                    });
+                },
+            );
+
+            if close_settings {
+                self.settings_state.open = false;
+            }
+            if hk_changed {
+                self.hotkeys.sync_bindings(&self.config.hotkeys);
+            }
+            if s_changed {
+                self.commit_config();
+            }
+        }
+    }
+}

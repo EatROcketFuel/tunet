@@ -1,0 +1,165 @@
+; Tunet Virtual Audio Cable Driver INF (4 independent virtual Input/Mic pairs)
+[Version]
+Signature="$WINDOWS NT$"
+Class=MEDIA
+ClassGUID={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+DriverVer=12/06/2026,1.0.0.0
+CatalogFile=tunetdriver.cat
+PnpLockdown=1
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64.10.0...16299
+
+[Standard.NTamd64.10.0...16299]
+%DeviceDesc%=TunetAudio.NT, ROOT\TunetAudio
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+TunetDriver.sys=1
+
+[DestinationDirs]
+TunetAudio.CopyList=13
+
+[TunetAudio.CopyList]
+TunetDriver.sys
+
+[TunetAudio.NT]
+Include=ks.inf, wdmaudio.inf
+Needs=KS.Registration, WDMAUDIO.Registration
+CopyFiles=TunetAudio.CopyList
+AddReg=TunetAudio.AddReg
+
+[TunetAudio.NT.Interfaces]
+; Cable 1
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Wave1%,Tunet.I.Wave1
+AddInterface=%KSCATEGORY_RENDER%,%KSNAME_Wave1%,Tunet.I.Wave1
+AddInterface=%KSCATEGORY_CAPTURE%,%KSNAME_Wave1%,Tunet.I.Wave1
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_Wave1%,Tunet.I.Wave1
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Topo1%,Tunet.I.Topo1
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_Topo1%,Tunet.I.Topo1
+
+; Cable 2
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Wave2%,Tunet.I.Wave2
+AddInterface=%KSCATEGORY_RENDER%,%KSNAME_Wave2%,Tunet.I.Wave2
+AddInterface=%KSCATEGORY_CAPTURE%,%KSNAME_Wave2%,Tunet.I.Wave2
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_Wave2%,Tunet.I.Wave2
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Topo2%,Tunet.I.Topo2
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_Topo2%,Tunet.I.Topo2
+
+; Cable 3
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Wave3%,Tunet.I.Wave3
+AddInterface=%KSCATEGORY_RENDER%,%KSNAME_Wave3%,Tunet.I.Wave3
+AddInterface=%KSCATEGORY_CAPTURE%,%KSNAME_Wave3%,Tunet.I.Wave3
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_Wave3%,Tunet.I.Wave3
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Topo3%,Tunet.I.Topo3
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_Topo3%,Tunet.I.Topo3
+
+; Cable 4
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Wave4%,Tunet.I.Wave4
+AddInterface=%KSCATEGORY_RENDER%,%KSNAME_Wave4%,Tunet.I.Wave4
+AddInterface=%KSCATEGORY_CAPTURE%,%KSNAME_Wave4%,Tunet.I.Wave4
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_Wave4%,Tunet.I.Wave4
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Topo4%,Tunet.I.Topo4
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_Topo4%,Tunet.I.Topo4
+
+[Tunet.I.Wave1]
+AddReg=Tunet.I.Wave1.AddReg
+[Tunet.I.Wave1.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Wave1.Name%
+
+[Tunet.I.Topo1]
+AddReg=Tunet.I.Topo1.AddReg
+[Tunet.I.Topo1.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Topo1.Name%
+
+[Tunet.I.Wave2]
+AddReg=Tunet.I.Wave2.AddReg
+[Tunet.I.Wave2.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Wave2.Name%
+
+[Tunet.I.Topo2]
+AddReg=Tunet.I.Topo2.AddReg
+[Tunet.I.Topo2.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Topo2.Name%
+
+[Tunet.I.Wave3]
+AddReg=Tunet.I.Wave3.AddReg
+[Tunet.I.Wave3.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Wave3.Name%
+
+[Tunet.I.Topo3]
+AddReg=Tunet.I.Topo3.AddReg
+[Tunet.I.Topo3.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Topo3.Name%
+
+[Tunet.I.Wave4]
+AddReg=Tunet.I.Wave4.AddReg
+[Tunet.I.Wave4.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Wave4.Name%
+
+[Tunet.I.Topo4]
+AddReg=Tunet.I.Topo4.AddReg
+[Tunet.I.Topo4.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Topo4.Name%
+
+[TunetAudio.AddReg]
+HKR,,AssociatedFilters,,"wdmaud,swmidi,redbook"
+HKR,,Driver,,TunetDriver.sys
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%DeviceDesc%
+
+[TunetAudio.NT.Services]
+AddService=TunetDriver,0x00000002,TunetAudio.Service
+
+[TunetAudio.Service]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\TunetDriver.sys
+
+[Strings]
+ProviderName="Tunet Audio"
+ManufacturerName="Tunet Audio"
+DiskName="Tunet Virtual Audio Driver Disk"
+DeviceDesc="Tunet Virtual Audio Cable"
+ServiceDesc="Tunet Virtual Audio Driver"
+
+Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO="{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER="{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE="{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME="{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY="{DDA54A40-1E4C-11D1-A050-405705C10000}"
+
+KSNAME_Wave1="TunetWave1"
+KSNAME_Topo1="TunetTopo1"
+KSNAME_Wave2="TunetWave2"
+KSNAME_Topo2="TunetTopo2"
+KSNAME_Wave3="TunetWave3"
+KSNAME_Topo3="TunetTopo3"
+KSNAME_Wave4="TunetWave4"
+KSNAME_Topo4="TunetTopo4"
+
+Wave1.Name="Tunet Cable 1"
+Topo1.Name="Tunet Cable 1 Mixer"
+Wave2.Name="Tunet Cable 2"
+Topo2.Name="Tunet Cable 2 Mixer"
+Wave3.Name="Tunet Cable 3"
+Topo3.Name="Tunet Cable 3 Mixer"
+Wave4.Name="Tunet Cable 4"
+Topo4.Name="Tunet Cable 4 Mixer"
