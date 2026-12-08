@@ -6,6 +6,7 @@ mod hotkeys;
 mod process;
 mod tray;
 mod ui;
+mod usbip;
 
 use crate::ui::{compute_popup_position, SoundRouterApp, POPUP_H, POPUP_W};
 use egui::{Vec2, ViewportBuilder};
@@ -41,7 +42,12 @@ fn main() -> eframe::Result<()> {
     };
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
-    let pos = compute_popup_position(1.0);
+    // When starting minimized (autostart), place off-screen until hidden in new() so OpenGL/winit initializes reliably
+    let pos = if start_minimized {
+        egui::Pos2::new(-32000.0, -32000.0)
+    } else {
+        compute_popup_position(1.0)
+    };
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()

@@ -2,7 +2,9 @@ use crate::audio::capture::{
     is_wasapi_float_format, WAVE_FORMAT_EXTENSIBLE_TAG,
 };
 use crate::audio::devices::open_device_by_id;
-use crate::audio::ring::{compute_vu_level, AudioRing, TARGET_SAMPLE_RATE};
+use crate::audio::ring::{
+    apply_soft_limiter, compute_vu_level, volume_to_gain, AudioRing, TARGET_SAMPLE_RATE,
+};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -24,7 +26,6 @@ pub struct VirtualMicRenderHandle {
     pub device_id: String,
     pub stop: Arc<AtomicBool>,
     pub muted_except_mic: Arc<AtomicBool>,
-    pub global_limiter: Arc<AtomicBool>,
     pub vu_bits: Arc<AtomicU32>,
     pub inputs: Arc<Mutex<Vec<MixerInput>>>,
 }
@@ -47,22 +48,6 @@ impl VirtualMicRenderHandle {
     }
 }
 
-/// Smooth soft-clipper / brickwall limiter around -0.5 dBFS (~0.94)
-#[inline]
-fn apply_limiter(sample: f32) -> f32 {
-    const THRESHOLD: f32 = 0.85;
-    const CEILING: f32 = 0.96;
-    let abs = sample.abs();
-    if abs <= THRESHOLD {
-        sample
-    } else {
-        let excess = abs - THRESHOLD;
-        let headroom = CEILING - THRESHOLD;
-        let shaped = THRESHOLD + headroom * (excess / headroom).tanh();
-        shaped.copysign(sample)
-    }
-}
-
 pub fn spawn_virtual_mic_render(
     device_id: String,
     muted_except_mic: bool,
@@ -77,7 +62,6 @@ pub fn spawn_virtual_mic_render(
         device_id: device_id.clone(),
         stop: stop.clone(),
         muted_except_mic: muted.clone(),
-        global_limiter: global_limiter.clone(),
         vu_bits: vu_bits.clone(),
         inputs: inputs.clone(),
     };
@@ -85,7 +69,14 @@ pub fn spawn_virtual_mic_render(
     thread::Builder::new()
         .name("virtual-mic-render".into())
         .spawn(move || {
-            let _ = run_render_loop(&device_id, stop, muted, global_limiter, vu_bits, inputs);
+            let _ = run_render_loop(
+                &device_id,
+                stop,
+                muted,
+                global_limiter,
+                vu_bits,
+                inputs,
+            );
         })
         .ok();
 
@@ -160,7 +151,7 @@ fn run_render_loop(
                 };
                 let avail_frames = buf_frames.saturating_sub(padding) as usize;
                 if avail_frames < 128 {
-                    thread::sleep(Duration::from_millis(4));
+                    thread::sleep(Duration::from_millis(8));
                     continue;
                 }
 
@@ -187,7 +178,7 @@ fn run_render_loop(
                     if mute_non_mic && !inp.is_physical_mic {
                         continue;
                     }
-                    let gain = inp.volume;
+                    let gain = volume_to_gain(inp.volume);
                     if gain <= 0.0001 {
                         continue;
                     }
@@ -198,7 +189,7 @@ fn run_render_loop(
 
                 if global_limiter.load(Ordering::Relaxed) {
                     for s in &mut mix_48k {
-                        *s = apply_limiter(*s);
+                        *s = apply_soft_limiter(*s);
                     }
                 } else {
                     for s in &mut mix_48k {

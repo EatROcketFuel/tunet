@@ -1,18 +1,25 @@
 pub mod graph;
+pub mod icons;
 pub mod picker;
 pub mod settings;
 
 use crate::audio::AudioEngine;
 use crate::config::{AppConfig, HotkeyTarget, ThemeMode};
 use crate::hotkeys::HotkeyRuntime;
-use crate::tray::{TrayAction, TrayController};
+use crate::tray::{
+    win32_hide_window, win32_make_tool_window, win32_show_window, TrayAction, TrayController,
+};
 use crate::ui::graph::{draw_node_graph, GraphState};
+use crate::ui::icons::IconCache;
 use crate::ui::picker::{draw_process_picker, ProcessPickerState};
-use crate::ui::settings::{draw_settings_contents, run_driver_script, SettingsState};
-use egui::{Color32, FontData, FontDefinitions, FontFamily, Pos2, RichText, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
+use crate::ui::settings::{draw_settings_contents, SettingsState};
+use crate::usbip::{open_usbip_driver_page, sync_usb_mics_async, MAX_USB_MICS};
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Pos2, RichText, Vec2, ViewportCommand};
 use parking_lot::Mutex;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const POPUP_W: f32 = 820.0;
 pub const POPUP_H: f32 = 540.0;
@@ -89,11 +96,27 @@ pub struct SoundRouterApp {
     graph_state: GraphState,
     picker_state: ProcessPickerState,
     settings_state: SettingsState,
+    icons: IconCache,
+    last_icon_scan: Instant,
     popup_visible: bool,
+    visible_flag: Arc<AtomicBool>,
+    hwnd_raw: isize,
+    last_shown_at: Instant,
     quitting: bool,
     applied_theme: Option<ThemeMode>,
     show_first_run_driver_prompt: bool,
     driver_prompt_error: Option<String>,
+}
+
+fn is_our_window_foreground(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return true;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    unsafe {
+        let fg = GetForegroundWindow();
+        (fg.0 as isize) == hwnd_raw
+    }
 }
 
 impl SoundRouterApp {
@@ -107,9 +130,39 @@ impl SoundRouterApp {
         let config = AppConfig::load();
         apply_theme(&cc.egui_ctx, config.theme);
 
+        let hwnd_raw: isize = cc
+            .window_handle()
+            .ok()
+            .and_then(|wh| match wh.as_raw() {
+                RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+                _ => None,
+            })
+            .unwrap_or(0);
+
+        let initial_visible = !start_minimized;
+        let visible_flag = Arc::new(AtomicBool::new(initial_visible));
+
         let engine = AudioEngine::start(config.clone());
         let tray_queue = Arc::new(Mutex::new(Vec::<TrayAction>::new()));
-        let tray = TrayController::create(cc.egui_ctx.clone(), tray_queue.clone()).ok();
+        let mut tray = None;
+        let max_attempts = if start_minimized { 20 } else { 3 };
+        for attempt in 0..max_attempts {
+            match TrayController::create(
+                cc.egui_ctx.clone(),
+                hwnd_raw,
+                visible_flag.clone(),
+                tray_queue.clone(),
+            ) {
+                Ok(t) => {
+                    tray = Some(t);
+                    break;
+                }
+                Err(_) if attempt + 1 < max_attempts => {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                Err(_) => break,
+            }
+        }
         let mut hotkeys = HotkeyRuntime::new();
         hotkeys.sync_bindings(&config.hotkeys);
 
@@ -117,6 +170,7 @@ impl SoundRouterApp {
         if show_event_raw != 0 {
             let q = tray_queue.clone();
             let c = cc.egui_ctx.clone();
+            let vis = visible_flag.clone();
             std::thread::Builder::new()
                 .name("single-instance-listener".into())
                 .spawn(move || {
@@ -126,8 +180,9 @@ impl SoundRouterApp {
                     loop {
                         let res = unsafe { WaitForSingleObject(handle, INFINITE) };
                         if res == WAIT_OBJECT_0 {
+                            vis.store(true, Ordering::SeqCst);
                             q.lock().push(TrayAction::ShowPopup);
-                            c.send_viewport_cmd(ViewportCommand::Visible(true));
+                            win32_show_window(hwnd_raw);
                             c.request_repaint();
                         } else {
                             break;
@@ -137,15 +192,16 @@ impl SoundRouterApp {
                 .ok();
         }
 
+        win32_make_tool_window(hwnd_raw);
         if start_minimized {
-            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            win32_hide_window(hwnd_raw);
         } else {
-            let pos = compute_popup_position(cc.egui_ctx.pixels_per_point());
-            cc.egui_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
-            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Focus);
+            win32_show_window(hwnd_raw);
         }
 
         let show_first_run_driver_prompt = !config.driver_prompt_shown;
+        let mut icons = IconCache::default();
+        icons.refresh_from_running();
 
         Self {
             applied_theme: Some(config.theme),
@@ -156,7 +212,12 @@ impl SoundRouterApp {
             graph_state: GraphState::default(),
             picker_state: ProcessPickerState::default(),
             settings_state: SettingsState::default(),
-            popup_visible: !start_minimized,
+            icons,
+            last_icon_scan: Instant::now(),
+            popup_visible: initial_visible,
+            visible_flag,
+            hwnd_raw,
+            last_shown_at: Instant::now(),
             quitting: false,
             show_first_run_driver_prompt,
             driver_prompt_error: None,
@@ -192,27 +253,25 @@ impl SoundRouterApp {
 
     fn show_popup(&mut self, ctx: &egui::Context, visible: bool) {
         self.popup_visible = visible;
+        self.visible_flag.store(visible, Ordering::SeqCst);
         if visible {
-            let pos = compute_popup_position(ctx.pixels_per_point());
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            self.last_shown_at = Instant::now();
+            win32_show_window(self.hwnd_raw);
+            ctx.request_repaint();
         } else {
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.settings_state.open = false;
+            self.picker_state.open = false;
+            self.graph_state.context_menu_node = None;
+            self.graph_state.context_menu_cable = None;
+            self.graph_state.context_menu_rect = None;
+            ctx.clear_animations();
+            win32_hide_window(self.hwnd_raw);
         }
     }
 }
 
 impl eframe::App for SoundRouterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Keep polling tray + hotkeys + VU meters smoothly (~30Hz when visible, ~10Hz when hidden)
-        let repaint_ms = if self.popup_visible || self.settings_state.open {
-            33
-        } else {
-            100
-        };
-        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
-
         if self.applied_theme != Some(self.config.theme) {
             apply_theme(ctx, self.config.theme);
             self.applied_theme = Some(self.config.theme);
@@ -228,22 +287,21 @@ impl eframe::App for SoundRouterApp {
         if let Some(ref tray) = self.tray {
             for action in tray.drain_actions() {
                 match action {
-                    TrayAction::TogglePopup => {
-                        let next = !self.popup_visible;
-                        self.show_popup(ctx, next);
-                    }
                     TrayAction::ShowPopup => {
+                        self.settings_state.open = false;
                         self.show_popup(ctx, true);
+                    }
+                    TrayAction::HidePopup => {
+                        self.show_popup(ctx, false);
                     }
                     TrayAction::OpenSettings => {
                         self.settings_state.open = true;
-                        if !self.popup_visible {
-                            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                        }
+                        self.show_popup(ctx, true);
                     }
                     TrayAction::Quit => {
                         self.quitting = true;
                         self.engine.shutdown();
+                        self.tray = None; // remove tray icon cleanly before exit
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                         return;
                     }
@@ -257,42 +315,141 @@ impl eframe::App for SoundRouterApp {
             self.toggle_mute_target(&target);
         }
 
+        // Auto-hide popup when user switches to another OS window
+        if self.popup_visible
+            && self.last_shown_at.elapsed() >= Duration::from_millis(350)
+            && !is_our_window_foreground(self.hwnd_raw)
+        {
+            self.show_popup(ctx, false);
+            return;
+        }
+
+        if !self.popup_visible {
+            // Do NOT schedule request_repaint_after while hidden!
+            // Windows does not deliver WM_PAINT to SW_HIDE windows, so an expired repaint timer
+            // causes winit to busy-spin at 100% of a CPU core. Tray/event callbacks wake us on demand.
+            return;
+        }
+
+        // Only repaint periodically while the popup is actually visible (~20 Hz for VU meters)
+        ctx.request_repaint_after(Duration::from_millis(50));
+
         let snap = self.engine.snapshot();
 
+        // Periodically discover exe paths for nodes whose icon hasn't loaded yet
+        if self.popup_visible
+            && self.last_icon_scan.elapsed() >= Duration::from_secs(6)
+            && self
+                .config
+                .nodes
+                .iter()
+                .any(|n| self.icons.is_missing(n.base_exe_name()))
+        {
+            self.icons.refresh_from_running();
+            self.last_icon_scan = Instant::now();
+        }
+
         // Main popup window contents
-        if self.popup_visible {
-            // Top bar
-            egui::TopBottomPanel::top("top_bar")
-                .exact_height(34.0)
-                .show(ctx, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.strong("Tunet");
+        // Top bar (clean, no hints)
+        egui::TopBottomPanel::top("top_bar")
+            .exact_height(32.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.strong("Tunet");
+                    if self.settings_state.open {
                         ui.separator();
-                        ui.label(
-                            RichText::new("ЛКМ по узлу — мьют кроме мик · ПКМ — громкость и конфиг")
-                                .small()
-                                .weak(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Скрыть").clicked() {
-                                self.show_popup(ctx, false);
-                            }
-                        });
+                        if ui.small_button("← Карта узлов").clicked() {
+                            self.settings_state.open = false;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Скрыть").clicked() {
+                            self.show_popup(ctx, false);
+                        }
                     });
                 });
+            });
 
-            // Bottom panel: process list + Add Process + Settings button
-            egui::TopBottomPanel::bottom("bottom_bar")
-                .exact_height(46.0)
+        // If Settings is open, render it inside the main Tunet window (never freezes on focus change!)
+        if self.settings_state.open {
+            let mut s_changed = false;
+            let mut hk_changed = false;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.inner_margin(12.0))
                 .show(ctx, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        if ui.button("+ Добавить процесс").clicked() {
-                            self.picker_state.open_and_refresh();
+                    let s_actions = draw_settings_contents(
+                        ui,
+                        &mut self.config,
+                        &snap,
+                        &mut self.settings_state,
+                    );
+                    s_changed = s_actions.config_changed;
+                    hk_changed = s_actions.hotkeys_changed;
+                });
+            if hk_changed {
+                self.hotkeys.sync_bindings(&self.config.hotkeys);
+            }
+            if s_changed {
+                self.commit_config();
+            }
+            return;
+        }
+
+        // Bottom panel: Add Process + joined (+/- node) + Settings + process strip
+        egui::TopBottomPanel::bottom("bottom_bar")
+            .exact_height(46.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    if ui.button("+ Добавить процесс").clicked() {
+                        self.picker_state.open_and_refresh(&mut self.icons);
+                    }
+
+                    // Joined segmented button: [+ Узел | − Узел]
+                    let can_add = self.config.cable_nodes.len() < MAX_USB_MICS;
+                    let can_del = self.config.cable_nodes.len() > 1;
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let add_btn = egui::Button::new("+ Узел").corner_radius(CornerRadius {
+                            nw: 4,
+                            sw: 4,
+                            ne: 0,
+                            se: 0,
+                        });
+                        if ui
+                            .add_enabled(can_add, add_btn)
+                            .on_hover_text("Добавить виртуальный USB-микрофон и переподключить USB")
+                            .clicked()
+                        {
+                            if self.config.add_cable_node(MAX_USB_MICS) {
+                                self.commit_config();
+                                sync_usb_mics_async(self.config.cable_nodes.len());
+                            }
                         }
-                        if ui.button("Настройки").clicked() {
-                            self.settings_state.open = true;
+
+                        let del_btn = egui::Button::new("− Узел").corner_radius(CornerRadius {
+                            nw: 0,
+                            sw: 0,
+                            ne: 4,
+                            se: 4,
+                        });
+                        if ui
+                            .add_enabled(can_del, del_btn)
+                            .on_hover_text("Удалить последний виртуальный USB-микрофон и переподключить USB")
+                            .clicked()
+                        {
+                            if self.config.remove_last_cable_node() {
+                                self.graph_state.context_menu_cable = None;
+                                self.graph_state.context_menu_rect = None;
+                                self.commit_config();
+                                sync_usb_mics_async(self.config.cable_nodes.len());
+                            }
                         }
-                        ui.separator();
+                    });
+
+                    if ui.button("Настройки").clicked() {
+                        self.settings_state.open = true;
+                    }
+                    ui.separator();
 
                         // Compact process list strip
                         egui::ScrollArea::horizontal()
@@ -320,8 +477,26 @@ impl eframe::App for SoundRouterApp {
                                             let label = RichText::new(&node.display_name)
                                                 .small()
                                                 .color(col);
+                                            let btn = if let Some(tid) = self
+                                                .icons
+                                                .get_id_with_fallback(
+                                                    ctx,
+                                                    &node.exe_name,
+                                                    Some(node.base_exe_name()),
+                                                )
+                                            {
+                                                egui::Button::image_and_text(
+                                                    egui::load::SizedTexture::new(
+                                                        tid,
+                                                        Vec2::splat(14.0),
+                                                    ),
+                                                    label,
+                                                )
+                                            } else {
+                                                egui::Button::new(label)
+                                            };
                                             if ui
-                                                .button(label)
+                                                .add(btn)
                                                 .on_hover_text("Нажмите для быстрого мьюта входящих кроме физ. микрофона")
                                                 .clicked()
                                             {
@@ -341,50 +516,52 @@ impl eframe::App for SoundRouterApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.inner_margin(6.0))
                 .show(ctx, |ui| {
-                    let g_actions =
-                        draw_node_graph(ui, &mut self.config, &snap, &mut self.graph_state);
+                    let g_actions = draw_node_graph(
+                        ui,
+                        &mut self.config,
+                        &snap,
+                        &mut self.graph_state,
+                        &mut self.icons,
+                    );
                     if g_actions.config_changed {
                         self.commit_config();
                     }
                 });
 
             // Process picker dialog
-            if draw_process_picker(ctx, &mut self.config, &snap, &mut self.picker_state) {
+            if draw_process_picker(
+                ctx,
+                &mut self.config,
+                &snap,
+                &mut self.picker_state,
+                &mut self.icons,
+            ) {
                 self.commit_config();
             }
 
-            // First-run driver installation prompt
+            // First-run USB microphone driver prompt (only if usbip-win2 is not installed)
             if self.show_first_run_driver_prompt {
-                if snap.driver_cables_count > 0 {
+                if snap.usbip_installed || snap.usb_mics_attached > 0 {
                     self.show_first_run_driver_prompt = false;
                     self.config.driver_prompt_shown = true;
                     self.commit_config();
                 } else {
                     let mut dismiss = false;
-                    egui::Window::new("Установка драйвера Tunet")
+                    egui::Window::new("Виртуальные USB-микрофоны Tunet")
                         .collapsible(false)
                         .resizable(false)
-                        .fixed_size([390.0, 175.0])
+                        .fixed_size([410.0, 175.0])
                         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                         .show(ctx, |ui| {
-                            ui.label("Для передачи звука в микрофоны приложений нужен виртуальный аудиодрайвер Tunet (4 кабеля).");
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("Потребуются права Администратора и перезагрузка ПК после установки.")
-                                    .small()
-                                    .weak(),
-                            );
+                            ui.label("Tunet создаёт виртуальные USB-микрофоны (Tunet Mic) через драйвер usbip-win2.");
                             if let Some(ref err) = self.driver_prompt_error {
                                 ui.add_space(4.0);
                                 ui.label(RichText::new(err).small().color(Color32::from_rgb(239, 68, 68)));
                             }
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
-                                if ui.button("Установить драйвер (Админ)").clicked() {
-                                    match run_driver_script("install_driver.bat") {
-                                        Ok(()) => dismiss = true,
-                                        Err(e) => self.driver_prompt_error = Some(e),
-                                    }
+                                if ui.button("Скачать usbip-win2").clicked() {
+                                    open_usbip_driver_page();
                                 }
                                 if ui.button("Позже").clicked() {
                                     dismiss = true;
@@ -398,48 +575,5 @@ impl eframe::App for SoundRouterApp {
                     }
                 }
             }
-        }
-
-        // Separate native OS Settings Window
-        if self.settings_state.open {
-            let mut close_settings = false;
-            let mut s_changed = false;
-            let mut hk_changed = false;
-
-            ctx.show_viewport_immediate(
-                ViewportId::from_hash_of("tunet_settings_window"),
-                ViewportBuilder::default()
-                    .with_title("Tunet — Настройки")
-                    .with_inner_size(Vec2::new(520.0, 500.0))
-                    .with_resizable(true)
-                    .with_always_on_top(),
-                |ctx, _class| {
-                    apply_theme(ctx, self.config.theme);
-                    if ctx.input(|i| i.viewport().close_requested()) {
-                        close_settings = true;
-                    }
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let s_actions = draw_settings_contents(
-                            ui,
-                            &mut self.config,
-                            &snap,
-                            &mut self.settings_state,
-                        );
-                        s_changed = s_actions.config_changed;
-                        hk_changed = s_actions.hotkeys_changed;
-                    });
-                },
-            );
-
-            if close_settings {
-                self.settings_state.open = false;
-            }
-            if hk_changed {
-                self.hotkeys.sync_bindings(&self.config.hotkeys);
-            }
-            if s_changed {
-                self.commit_config();
-            }
-        }
     }
 }

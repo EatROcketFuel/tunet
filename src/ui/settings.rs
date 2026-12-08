@@ -3,6 +3,7 @@ use crate::config::{
     set_windows_autostart, AppConfig, HotkeyBinding, HotkeyModifiers, HotkeyTarget, ThemeMode,
 };
 use crate::hotkeys::egui_key_to_name;
+use crate::usbip::{open_usbip_driver_page, sync_usb_mics_async};
 use egui::{Color32, RichText, Ui};
 use std::path::PathBuf;
 
@@ -323,43 +324,47 @@ pub fn draw_settings_contents(
 
         ui.add_space(6.0);
 
-        // 4. Custom Virtual Audio Driver status & installer
+        // 4. Built-in USB/IP Virtual Microphones (signed usbip-win2, NO Test Mode!)
+        let wanted_mics = cfg.cable_nodes.len().max(1);
         ui.group(|ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Виртуальный аудиодрайвер Tunet").strong());
-            if snap.driver_cables_count > 0 {
-                ui.label(
-                    RichText::new(format!(
-                        "Установлен: обнаружено {} виртуальных кабелей Tunet",
-                        snap.driver_cables_count
-                    ))
-                    .color(Color32::from_rgb(34, 197, 94)),
-                );
+            ui.label(RichText::new("Виртуальные USB-микрофоны (Tunet Mic)").strong());
+            if snap.usbip_installed {
+                if snap.usb_mics_attached > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "Активно USB-микрофонов: {} / {} (подключаются автоматически)",
+                            snap.usb_mics_attached, wanted_mics
+                        ))
+                        .color(Color32::from_rgb(34, 197, 94)),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Драйвер usbip-win2 найден — подключение USB-микрофонов...")
+                            .color(Color32::from_rgb(245, 158, 11)),
+                    );
+                }
             } else {
                 ui.label(
-                    RichText::new("Драйвер Tunet не обнаружен (можно установить кнопкой ниже)")
+                    RichText::new("Нужен драйвер usbip-win2")
                         .color(Color32::from_rgb(245, 158, 11)),
                 );
             }
 
             ui.horizontal(|ui| {
-                if ui.button("Установить драйвер (Админ)").clicked() {
-                    match run_driver_script("install_driver.bat") {
-                        Ok(()) => {
-                            state.status_msg =
-                                Some("Запущен установщик драйвера (см. окно консоли)".to_string())
-                        }
-                        Err(e) => state.status_msg = Some(e),
+                if !snap.usbip_installed {
+                    if ui.button("Скачать usbip-win2").clicked() {
+                        open_usbip_driver_page();
+                        state.status_msg = Some(
+                            "Открыта страница официального подписанного драйвера usbip-win2".to_string(),
+                        );
                     }
                 }
-                if ui.button("Удалить драйвер (Админ)").clicked() {
-                    match run_driver_script("uninstall_driver.bat") {
-                        Ok(()) => {
-                            state.status_msg =
-                                Some("Запущено удаление драйвера".to_string())
-                        }
-                        Err(e) => state.status_msg = Some(e),
-                    }
+                if ui.button("Переподключить USB-микрофоны").clicked() {
+                    sync_usb_mics_async(wanted_mics);
+                    state.status_msg = Some(format!(
+                        "Синхронизация {wanted_mics} виртуальных USB-микрофонов запущена"
+                    ));
                 }
             });
         });

@@ -127,3 +127,80 @@ pub fn compute_vu_level(samples: &[f32]) -> f32 {
     // Blend RMS and peak for a responsive meter
     (rms * 0.65 + peak * 0.35).clamp(0.0, 1.0)
 }
+
+/// Convert UI slider volume `v` in `[0.0, 2.0]` to decibels:
+/// - `0.0`        -> `-inf` dB (silence)
+/// - `0.0..=1.0`  -> logarithmic attenuation `-48 dB .. 0 dB`
+/// - `1.0..=2.0`  -> logarithmic boost `0 dB .. +36 dB` (up to ~63.1x)
+#[inline]
+pub fn volume_to_db(vol: f32) -> f32 {
+    if vol <= 0.005 {
+        f32::NEG_INFINITY
+    } else if vol <= 1.0 {
+        -48.0 * (1.0 - vol)
+    } else {
+        36.0 * (vol - 1.0).min(1.0)
+    }
+}
+
+/// Convert decibels in `[-48.0, +36.0]` back to stored volume `v` in `[0.0, 2.0]`.
+#[inline]
+pub fn db_to_volume(db: f32) -> f32 {
+    if db <= -47.9 {
+        0.0
+    } else if db <= 0.0 {
+        (1.0 + db / 48.0).clamp(0.0, 1.0)
+    } else {
+        (1.0 + db / 36.0).clamp(1.0, 2.0)
+    }
+}
+
+/// Convert stored volume `v` in `[0.0, 2.0]` to finite slider dB in `[-48.0, +36.0]`.
+#[inline]
+pub fn volume_to_slider_db(vol: f32) -> f32 {
+    if vol <= 0.005 {
+        -48.0
+    } else {
+        volume_to_db(vol).clamp(-48.0, 36.0)
+    }
+}
+
+/// Convert UI slider volume `v` in `[0.0, 2.0]` to linear amplitude gain using logarithmic dB scaling.
+#[inline]
+pub fn volume_to_gain(vol: f32) -> f32 {
+    if vol <= 0.005 {
+        return 0.0;
+    }
+    let db = volume_to_db(vol);
+    10.0_f32.powf(db / 20.0)
+}
+
+/// Format slider dB in `[-48.0, +36.0]` as Russian dB string (`"-∞ дБ"`, `"-12.0 дБ"`, `"0.0 дБ"`, `"+18.0 дБ"`).
+pub fn format_slider_db(db: f64) -> String {
+    if db <= -47.9 {
+        "-∞ дБ".to_string()
+    } else if db >= 0.05 {
+        format!("+{db:.1} дБ")
+    } else if db <= -0.05 {
+        format!("{db:.1} дБ")
+    } else {
+        "0.0 дБ".to_string()
+    }
+}
+
+/// Smooth soft-clipper / brickwall limiter around -0.5 dBFS (~0.96).
+/// Completely transparent for signals below 0.85.
+#[inline]
+pub fn apply_soft_limiter(sample: f32) -> f32 {
+    const THRESHOLD: f32 = 0.85;
+    const CEILING: f32 = 0.96;
+    let abs = sample.abs();
+    if abs <= THRESHOLD {
+        sample
+    } else {
+        let excess = abs - THRESHOLD;
+        let headroom = CEILING - THRESHOLD;
+        let shaped = THRESHOLD + headroom * (excess / headroom).tanh();
+        shaped.copysign(sample)
+    }
+}

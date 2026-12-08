@@ -1,5 +1,7 @@
 use crate::audio::capture::{decode_wasapi_buffer, WAVE_FORMAT_IEEE_FLOAT_TAG};
-use crate::audio::ring::{compute_vu_level, convert_to_48k_stereo, AudioRing, TARGET_SAMPLE_RATE};
+use crate::audio::ring::{
+    compute_vu_level, convert_to_48k_stereo, AudioRing, TARGET_SAMPLE_RATE,
+};
 use parking_lot::Mutex;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -28,6 +30,16 @@ use windows::Win32::System::Variant::VT_BLOB;
 struct ActivationHandler {
     event: windows::Win32::Foundation::HANDLE,
     result: Mutex<Option<windows::core::Result<IAudioClient>>>,
+}
+
+impl Drop for ActivationHandler {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.event.0.is_null() {
+                let _ = CloseHandle(self.event);
+            }
+        }
+    }
 }
 
 impl IAgileObject_Impl for ActivationHandler_Impl {}
@@ -77,7 +89,9 @@ unsafe fn activate_process_loopback(pid: u32) -> windows::core::Result<IAudioCli
         },
     };
 
-    let prop = PROPVARIANT {
+    // Wrap PROPVARIANT in ManuallyDrop so Drop does NOT call PropVariantClear/CoTaskMemFree
+    // on our stack-allocated AUDIOCLIENT_ACTIVATION_PARAMS pointer.
+    let prop = ManuallyDrop::new(PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
             Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
                 vt: VT_BLOB,
@@ -92,17 +106,16 @@ unsafe fn activate_process_loopback(pid: u32) -> windows::core::Result<IAudioCli
                 },
             }),
         },
-    };
+    });
 
     let _op = ActivateAudioInterfaceAsync(
         VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
         &IAudioClient::IID,
-        Some(&prop),
+        Some(&*prop),
         &handler,
     )?;
 
     let wait_res = WaitForSingleObject(event, 3000);
-    let _ = CloseHandle(event);
 
     if wait_res != WAIT_OBJECT_0 {
         return Err(windows::core::Error::from_win32());
@@ -118,7 +131,6 @@ unsafe fn activate_process_loopback(pid: u32) -> windows::core::Result<IAudioCli
 }
 
 pub struct ProcessLoopbackHandle {
-    pub exe_name: String,
     pub pid: u32,
     pub stop: Arc<AtomicBool>,
     pub vu_bits: Arc<AtomicU32>,
@@ -145,7 +157,6 @@ pub fn spawn_process_loopback(exe_name: String, pid: u32) -> ProcessLoopbackHand
     let sinks: Arc<Mutex<Vec<Arc<AudioRing>>>> = Arc::new(Mutex::new(Vec::new()));
 
     let handle = ProcessLoopbackHandle {
-        exe_name: exe_name.clone(),
         pid,
         stop: stop.clone(),
         vu_bits: vu_bits.clone(),
@@ -205,7 +216,7 @@ fn run_loopback_thread(
             };
 
             if packet_len == 0 {
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(8));
                 continue;
             }
 

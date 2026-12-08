@@ -9,8 +9,11 @@ use crate::audio::devices::{list_capture_devices, list_render_devices, AudioDevi
 use crate::audio::loopback::{spawn_process_loopback, ProcessLoopbackHandle};
 use crate::audio::render::{spawn_virtual_mic_render, MixerInput, VirtualMicRenderHandle};
 use crate::audio::ring::AudioRing;
-use crate::config::{AppConfig, NodeId};
-use crate::process::find_pids_for_exe;
+use crate::config::{AppConfig, CableNode, NodeId};
+use crate::process::list_process_pids_fast;
+use crate::usbip::{
+    detach_usb_mics_best_effort, find_usbip_exe, sync_usb_mics_async, UsbMicServer, MAX_USB_MICS,
+};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +30,10 @@ pub struct AudioSnapshot {
     pub render_devices: Vec<AudioDeviceInfo>,
     pub capture_devices: Vec<AudioDeviceInfo>,
     pub driver_cables_count: usize,
+    pub usbip_installed: bool,
+    pub usb_mics_attached: usize,
+    pub usb_mic_attached_map: HashMap<usize, bool>,
+    pub usb_mic_streaming_map: HashMap<usize, bool>,
 }
 
 pub struct AudioEngine {
@@ -79,6 +86,29 @@ impl AudioEngine {
     }
 }
 
+pub fn resolve_cable_device_id(
+    cable: &CableNode,
+    render_devices: &[AudioDeviceInfo],
+) -> Option<String> {
+    if let Some(ref custom) = cable.device_id {
+        if render_devices.iter().any(|d| &d.id == custom) {
+            return Some(custom.clone());
+        }
+    }
+    let needle = format!("cable {}", cable.cable_index);
+    if let Some(d) = render_devices
+        .iter()
+        .find(|d| d.is_sound_router_cable && d.name.to_lowercase().contains(&needle))
+    {
+        return Some(d.id.clone());
+    }
+    render_devices
+        .iter()
+        .filter(|d| d.is_sound_router_cable)
+        .nth(cable.cable_index.saturating_sub(1))
+        .map(|d| d.id.clone())
+}
+
 fn run_orchestrator(
     desired_config: Arc<Mutex<AppConfig>>,
     config_dirty: Arc<AtomicBool>,
@@ -86,6 +116,15 @@ fn run_orchestrator(
     snapshot: Arc<Mutex<AudioSnapshot>>,
     stop: Arc<AtomicBool>,
 ) {
+    let usb_server = UsbMicServer::start(MAX_USB_MICS, global_limiter.clone());
+    let mut usbip_installed = find_usbip_exe().is_some();
+
+    // Automatically attach the configured number of USB microphones on startup!
+    if usbip_installed {
+        let initial_count = desired_config.lock().cable_nodes.len().max(1);
+        sync_usb_mics_async(initial_count);
+    }
+
     let mut mic_handle: Option<MicCaptureHandle> = None;
     let mut loopbacks: HashMap<String, ProcessLoopbackHandle> = HashMap::new();
     let mut renders: HashMap<String, VirtualMicRenderHandle> = HashMap::new();
@@ -100,21 +139,29 @@ fn run_orchestrator(
         let now = Instant::now();
         let mut need_rewire = config_dirty.swap(false, Ordering::Relaxed);
 
-        if now.duration_since(last_device_scan) >= Duration::from_secs(3) {
+        if now.duration_since(last_device_scan) >= Duration::from_secs(6) {
             cached_renders = list_render_devices();
             cached_captures = list_capture_devices();
+            usbip_installed = find_usbip_exe().is_some();
             last_device_scan = now;
         }
 
         let cfg = desired_config.lock().clone();
 
-        // Check running PIDs for all configured nodes every 1.2s
-        if now.duration_since(last_process_scan) >= Duration::from_millis(1200) || need_rewire {
+        // Fast ToolHelp32 PID check every 2.5s (no EnumWindows/OpenProcess overhead!)
+        if now.duration_since(last_process_scan) >= Duration::from_millis(2500) || need_rewire {
+            let pid_map = list_process_pids_fast();
             let mut new_pids = HashMap::new();
             for node in &cfg.nodes {
-                let pids = find_pids_for_exe(&node.exe_name);
-                if let Some(&pid) = pids.first() {
-                    new_pids.insert(node.exe_name.clone(), pid);
+                let base_exe = node.base_exe_name().to_lowercase();
+                if let Some(pids) = pid_map.get(&base_exe) {
+                    if let Some(target_pid) = node.target_pid {
+                        if pids.contains(&target_pid) {
+                            new_pids.insert(node.exe_name.clone(), target_pid);
+                        }
+                    } else if let Some(&pid) = pids.first() {
+                        new_pids.insert(node.exe_name.clone(), pid);
+                    }
                 }
             }
             if new_pids != active_pids {
@@ -168,7 +215,7 @@ fn run_orchestrator(
                 }
             }
 
-            // 2. Reconcile virtual mic renderers (one per receiving node with a selected virtual_mic_device_id)
+            // 2. Reconcile virtual mic renderers (WASAPI fallback for process nodes & manual-override cable nodes)
             let mut wanted_renders: HashMap<String, (String, bool)> = HashMap::new();
             for node in &cfg.nodes {
                 if let Some(ref dev_id) = node.virtual_mic_device_id {
@@ -176,6 +223,16 @@ fn run_orchestrator(
                         node.exe_name.clone(),
                         (dev_id.clone(), node.muted_except_mic),
                     );
+                }
+            }
+            for cable in &cfg.cable_nodes {
+                if let Some(ref custom_dev) = cable.device_id {
+                    if cached_renders.iter().any(|d| &d.id == custom_dev) {
+                        wanted_renders.insert(
+                            cable.id.clone(),
+                            (custom_dev.clone(), cable.muted_except_mic),
+                        );
+                    }
                 }
             }
 
@@ -196,7 +253,11 @@ fn run_orchestrator(
                 } else {
                     renders.insert(
                         exe.clone(),
-                        spawn_virtual_mic_render(dev_id.clone(), *muted, global_limiter.clone()),
+                        spawn_virtual_mic_render(
+                            dev_id.clone(),
+                            *muted,
+                            global_limiter.clone(),
+                        ),
                     );
                 }
             }
@@ -204,6 +265,12 @@ fn run_orchestrator(
             // 3. Build fan-out AudioRings from each source (mic / process loopback) to each receiving render
             let mut mic_sinks: Vec<Arc<AudioRing>> = Vec::new();
             let mut proc_sinks: HashMap<String, Vec<Arc<AudioRing>>> = HashMap::new();
+
+            let proc_volumes: HashMap<String, f32> = cfg
+                .nodes
+                .iter()
+                .map(|n| (n.exe_name.clone(), n.volume))
+                .collect();
 
             for (to_exe, render_handle) in &renders {
                 let mut mixer_inputs = Vec::new();
@@ -217,24 +284,67 @@ fn run_orchestrator(
                             mic_sinks.push(ring.clone());
                             mixer_inputs.push(MixerInput {
                                 is_physical_mic: true,
-                                volume: conn.volume,
+                                volume: 1.0,
                                 ring,
                             });
                         }
                         NodeId::Process(from_exe) => {
+                            let vol = proc_volumes.get(from_exe).copied().unwrap_or(1.0);
                             proc_sinks
                                 .entry(from_exe.clone())
                                 .or_default()
                                 .push(ring.clone());
                             mixer_inputs.push(MixerInput {
                                 is_physical_mic: false,
-                                volume: conn.volume,
+                                volume: vol,
                                 ring,
                             });
                         }
                     }
                 }
                 render_handle.set_inputs(mixer_inputs);
+            }
+
+            // 3b. Wire built-in USB/IP virtual microphones (Tunet Mic 1..8) directly from sources
+            for cable in &cfg.cable_nodes {
+                if let Some(usb_dev) = usb_server.device_for_cable_index(cable.cable_index) {
+                    usb_dev.set_muted_except_mic(cable.muted_except_mic);
+                    if cable.device_id.is_some() {
+                        // Manual WASAPI override selected -> clear USB inputs
+                        usb_dev.set_inputs(Vec::new());
+                        continue;
+                    }
+                    let mut mixer_inputs = Vec::new();
+                    for conn in &cfg.connections {
+                        if conn.to != cable.id {
+                            continue;
+                        }
+                        let ring = Arc::new(AudioRing::new());
+                        match &conn.from {
+                            NodeId::PhysicalMic => {
+                                mic_sinks.push(ring.clone());
+                                mixer_inputs.push(MixerInput {
+                                    is_physical_mic: true,
+                                    volume: 1.0,
+                                    ring,
+                                });
+                            }
+                            NodeId::Process(from_exe) => {
+                                let vol = proc_volumes.get(from_exe).copied().unwrap_or(1.0);
+                                proc_sinks
+                                    .entry(from_exe.clone())
+                                    .or_default()
+                                    .push(ring.clone());
+                                mixer_inputs.push(MixerInput {
+                                    is_physical_mic: false,
+                                    volume: vol,
+                                    ring,
+                                });
+                            }
+                        }
+                    }
+                    usb_dev.set_inputs(mixer_inputs);
+                }
             }
 
             if let Some(ref mh) = mic_handle {
@@ -247,6 +357,18 @@ fn run_orchestrator(
         }
 
         // Update UI snapshot
+        let mut usb_attached_map = HashMap::new();
+        let mut usb_streaming_map = HashMap::new();
+        let mut usb_attached_count = 0usize;
+        for d in &usb_server.devices {
+            let att = d.is_attached();
+            if att {
+                usb_attached_count += 1;
+            }
+            usb_attached_map.insert(d.index, att);
+            usb_streaming_map.insert(d.index, d.is_streaming());
+        }
+
         let mut snap = AudioSnapshot {
             mic_vu: mic_handle.as_ref().map(|h| h.vu()).unwrap_or(0.0),
             node_out_vu: HashMap::new(),
@@ -258,6 +380,10 @@ fn run_orchestrator(
                 .count(),
             render_devices: cached_renders.clone(),
             capture_devices: cached_captures.clone(),
+            usbip_installed,
+            usb_mics_attached: usb_attached_count,
+            usb_mic_attached_map: usb_attached_map,
+            usb_mic_streaming_map: usb_streaming_map,
         };
 
         for (exe, lb) in &loopbacks {
@@ -266,12 +392,21 @@ fn run_orchestrator(
         for (exe, r) in &renders {
             snap.node_in_vu.insert(exe.clone(), r.vu());
         }
+        for cable in &cfg.cable_nodes {
+            if cable.device_id.is_none() {
+                if let Some(usb_dev) = usb_server.device_for_cable_index(cable.cable_index) {
+                    snap.node_in_vu.insert(cable.id.clone(), usb_dev.vu());
+                }
+            }
+        }
 
         *snapshot.lock() = snap;
-        thread::sleep(Duration::from_millis(33)); // ~30 FPS VU updates
+        thread::sleep(Duration::from_millis(50)); // 20 Hz VU updates
     }
 
     // Cleanup
+    usb_server.shutdown();
+    detach_usb_mics_best_effort();
     if let Some(mh) = mic_handle {
         mh.stop_capture();
     }

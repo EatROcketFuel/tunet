@@ -1,14 +1,43 @@
-use crate::audio::AudioSnapshot;
+use crate::audio::ring::{db_to_volume, format_slider_db, volume_to_slider_db};
+use crate::audio::{resolve_cable_device_id, AudioSnapshot};
 use crate::config::{AppConfig, Connection, NodeId, ThemeMode};
+use crate::ui::icons::IconCache;
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
+    Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
 };
 
-const NODE_W: f32 = 186.0;
-const NODE_H: f32 = 82.0;
-const MIC_W: f32 = 176.0;
-const MIC_H: f32 = 84.0;
+const NODE_W: f32 = 192.0;
+const NODE_H: f32 = 88.0;
+const MIC_W: f32 = 186.0;
+const MIC_H: f32 = 82.0;
+const CABLE_W: f32 = 178.0;
+const CABLE_H: f32 = 72.0;
 const SOCKET_RADIUS: f32 = 6.5;
+
+fn draw_db_slider(ui: &mut Ui, vol: &mut f32) -> bool {
+    let mut db = volume_to_slider_db(*vol);
+    let resp = ui.add(
+        egui::Slider::new(&mut db, -48.0..=36.0)
+            .custom_formatter(|v, _| format_slider_db(v))
+            .custom_parser(|s| {
+                let cleaned = s.replace("дБ", "").replace("dB", "").trim().to_string();
+                cleaned.parse::<f64>().ok()
+            }),
+    );
+    if resp.changed() {
+        *vol = db_to_volume(db);
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum DragTarget {
+    PhysicalMic,
+    Process(String),
+    Cable(String),
+}
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -76,11 +105,13 @@ impl Palette {
 #[derive(Default)]
 pub struct GraphState {
     pub dragging_wire_from: Option<NodeId>,
-    pub dragging_node: Option<NodeId>,
+    pub dragging_node: Option<DragTarget>,
     pub drag_origin_mouse: Pos2,
     pub drag_moved: bool,
-    pub context_menu_node: Option<String>, // exe_name
+    pub context_menu_node: Option<String>,  // exe_name
+    pub context_menu_cable: Option<String>, // cable id
     pub context_menu_pos: Pos2,
+    pub context_menu_rect: Option<Rect>,
     pub new_profile_name: String,
     pub status_toast: Option<String>,
     pub pan_offset: Vec2,
@@ -147,6 +178,7 @@ pub fn draw_node_graph(
     cfg: &mut AppConfig,
     snap: &AudioSnapshot,
     state: &mut GraphState,
+    icons: &mut IconCache,
 ) -> GraphActions {
     let mut actions = GraphActions {
         config_changed: false,
@@ -190,12 +222,31 @@ pub fn draw_node_graph(
     let node_rect_for = |pos: [f32; 2]| {
         Rect::from_min_size(origin + Vec2::new(pos[0], pos[1]), Vec2::new(NODE_W, NODE_H))
     };
+    let cable_rect_for = |pos: [f32; 2]| {
+        Rect::from_min_size(origin + Vec2::new(pos[0], pos[1]), Vec2::new(CABLE_W, CABLE_H))
+    };
 
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-    let primary_down = ui.input(|i| i.pointer.primary_down());
-    let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
-    let primary_released = ui.input(|i| i.pointer.primary_released());
-    let secondary_clicked = ui.input(|i| i.pointer.secondary_clicked());
+    let raw_primary_down = ui.input(|i| i.pointer.primary_down());
+    let raw_primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+    let raw_primary_released = ui.input(|i| i.pointer.primary_released());
+    let raw_secondary_clicked = ui.input(|i| i.pointer.secondary_clicked());
+
+    let ctx_menu_open = state.context_menu_node.is_some() || state.context_menu_cable.is_some();
+    let any_popup_open = ui.ctx().memory(|m| m.any_popup_open());
+    let pointer_in_ctx_menu = ctx_menu_open
+        && (any_popup_open
+            || state
+                .context_menu_rect
+                .zip(pointer_pos)
+                .map(|(r, p)| r.expand(4.0).contains(p))
+                .unwrap_or(false));
+
+    // Mask canvas pointer input whenever pointer is inside an open context menu or its ComboBox popup
+    let primary_down = raw_primary_down && !pointer_in_ctx_menu;
+    let primary_pressed = raw_primary_pressed && !pointer_in_ctx_menu;
+    let primary_released = raw_primary_released && !pointer_in_ctx_menu;
+    let secondary_clicked = raw_secondary_clicked && !pointer_in_ctx_menu;
 
     // 1. Draw existing Bézier connections (+ clickable midpoint disconnect pill)
     let mut conn_to_remove: Option<usize> = None;
@@ -211,15 +262,26 @@ pub fn draw_node_graph(
                     Pos2::new(r.right(), r.center().y)
                 }),
         };
-        let end_node = cfg.nodes.iter().find(|n| n.exe_name == conn.to);
-        let (Some(p0), Some(dst_node)) = (start, end_node) else {
+        let end_info: Option<(Pos2, bool)> = cfg
+            .nodes
+            .iter()
+            .find(|n| n.exe_name == conn.to)
+            .map(|n| {
+                let r = node_rect_for(n.pos);
+                (Pos2::new(r.left(), r.center().y), n.muted_except_mic)
+            })
+            .or_else(|| {
+                cfg.cable_nodes.iter().find(|c| c.id == conn.to).map(|c| {
+                    let r = cable_rect_for(c.pos);
+                    (Pos2::new(r.left(), r.center().y), c.muted_except_mic)
+                })
+            });
+        let (Some(p0), Some((p3, dst_muted))) = (start, end_info) else {
             continue;
         };
-        let dst_rect = node_rect_for(dst_node.pos);
-        let p3 = Pos2::new(dst_rect.left(), dst_rect.center().y);
 
         let is_mic = matches!(conn.from, NodeId::PhysicalMic);
-        let is_muted = dst_node.muted_except_mic && !is_mic;
+        let is_muted = dst_muted && !is_mic;
         let wire_col = if is_muted {
             pal.wire_muted
         } else if is_mic {
@@ -310,23 +372,14 @@ pub fn draw_node_graph(
         );
         draw_vu_bar(&painter, vu_rect, snap.mic_vu, pal.vu_bg);
 
-        // Volume slider inside Physical Mic node
+        // Volume slider inside Physical Mic node (in dB, no %)
         let slider_rect = Rect::from_min_size(
             Pos2::new(mic_rect.left() + 10.0, mic_rect.top() + 44.0),
-            Vec2::new(MIC_W - 24.0, 26.0),
+            Vec2::new(MIC_W - 22.0, 26.0),
         );
         let mut slider_ui = ui.new_child(egui::UiBuilder::new().max_rect(slider_rect));
         slider_ui.horizontal(|ui| {
-            let mut pct = (cfg.physical_mic_volume * 100.0).round();
-            if ui
-                .add(
-                    egui::Slider::new(&mut pct, 0.0..=200.0)
-                        .suffix("%")
-                        .show_value(true),
-                )
-                .changed()
-            {
-                cfg.physical_mic_volume = (pct / 100.0).clamp(0.0, 2.0);
+            if draw_db_slider(ui, &mut cfg.physical_mic_volume) {
                 actions.config_changed = true;
             }
         });
@@ -352,7 +405,7 @@ pub fn draw_node_graph(
             && pointer_pos.map(|mp| header_rect.contains(mp)).unwrap_or(false)
             && state.dragging_wire_from.is_none()
         {
-            state.dragging_node = Some(NodeId::PhysicalMic);
+            state.dragging_node = Some(DragTarget::PhysicalMic);
             state.drag_origin_mouse = pointer_pos.unwrap_or_default();
             state.drag_moved = false;
         }
@@ -361,8 +414,9 @@ pub fn draw_node_graph(
     // 4. Draw Process Nodes
     let mut clicked_mute_exe: Option<String> = None;
     let mut open_ctx_for: Option<(String, Pos2)> = None;
+    let mut vol_changed_exe: Option<String> = None;
 
-    for node in &cfg.nodes {
+    for node in &mut cfg.nodes {
         let r = node_rect_for(node.pos);
         let in_sock = Pos2::new(r.left(), r.center().y);
         let out_sock = Pos2::new(r.right(), r.center().y);
@@ -399,17 +453,52 @@ pub fn draw_node_graph(
             egui::StrokeKind::Outside,
         );
 
-        // Active status dot + name
+        // Process icon + active status dot + name
         let dot_col = if is_running {
             Color32::from_rgb(34, 197, 94)
         } else {
             Color32::from_rgb(100, 116, 139)
         };
-        painter.circle_filled(Pos2::new(r.left() + 12.0, r.top() + 12.0), 4.0, dot_col);
+        let icon_id = icons.get_id_with_fallback(
+            ui.ctx(),
+            &node.exe_name,
+            Some(node.base_exe_name()),
+        );
+        let text_left = if let Some(tid) = icon_id {
+            let icon_rect = Rect::from_min_size(
+                Pos2::new(r.left() + 6.0, r.top() + 4.0),
+                Vec2::splat(16.0),
+            );
+            painter.image(
+                tid,
+                icon_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            let dot_pos = Pos2::new(icon_rect.right() - 1.0, icon_rect.bottom() - 1.0);
+            painter.circle_filled(dot_pos, 3.5, dot_col);
+            painter.circle_stroke(dot_pos, 3.5, Stroke::new(1.2_f32, pal.node_header_bg));
+            r.left() + 28.0
+        } else {
+            painter.circle_filled(Pos2::new(r.left() + 12.0, r.top() + 12.0), 4.0, dot_col);
+            r.left() + 22.0
+        };
+        let max_chars = if node.muted_except_mic { 11 } else { 20 };
+        let short_title: String = if node.display_name.chars().count() > max_chars {
+            format!(
+                "{}...",
+                node.display_name
+                    .chars()
+                    .take(max_chars.saturating_sub(3))
+                    .collect::<String>()
+            )
+        } else {
+            node.display_name.clone()
+        };
         painter.text(
-            Pos2::new(r.left() + 22.0, r.top() + 12.0),
+            Pos2::new(text_left, r.top() + 12.0),
             Align2::LEFT_CENTER,
-            &node.display_name,
+            &short_title,
             FontId::proportional(12.5),
             pal.text_primary,
         );
@@ -430,48 +519,41 @@ pub fn draw_node_graph(
             );
         }
 
-        // Virtual mic subtitle
-        let vmic_label = node
-            .virtual_mic_device_id
-            .as_ref()
-            .and_then(|id| snap.render_devices.iter().find(|d| &d.id == id))
-            .map(|d| d.name.as_str())
-            .unwrap_or("Вирт. мик не выбран");
-        let short_vmic: String = if vmic_label.chars().count() > 24 {
-            format!("{}…", vmic_label.chars().take(23).collect::<String>())
-        } else {
-            vmic_label.to_string()
-        };
-        painter.text(
-            Pos2::new(r.left() + 10.0, r.top() + 34.0),
-            Align2::LEFT_CENTER,
-            &short_vmic,
-            FontId::proportional(10.5),
-            pal.text_secondary,
+        // Dual VU bars: captured process audio (OUT) and mixed virtual mic (IN)
+        let out_vu = snap.node_out_vu.get(&node.exe_name).copied().unwrap_or(0.0);
+        let in_vu = snap.node_in_vu.get(&node.exe_name).copied().unwrap_or(0.0);
+        let vu_in_rect = Rect::from_min_size(
+            Pos2::new(r.left() + 10.0, r.top() + 29.0),
+            Vec2::new((NODE_W - 28.0) * 0.5, 5.0),
         );
+        let vu_out_rect = Rect::from_min_size(
+            Pos2::new(vu_in_rect.right() + 8.0, r.top() + 29.0),
+            Vec2::new((NODE_W - 28.0) * 0.5, 5.0),
+        );
+        draw_vu_bar(&painter, vu_in_rect, in_vu, pal.vu_bg);
+        draw_vu_bar(&painter, vu_out_rect, out_vu, pal.vu_bg);
+
+        // Process output volume slider in dB (directly on the process node)
+        let proc_slider_rect = Rect::from_min_size(
+            Pos2::new(r.left() + 10.0, r.top() + 39.0),
+            Vec2::new(NODE_W - 22.0, 24.0),
+        );
+        let mut pslider_ui = ui.new_child(egui::UiBuilder::new().max_rect(proc_slider_rect));
+        pslider_ui.horizontal(|ui| {
+            if draw_db_slider(ui, &mut node.volume) {
+                vol_changed_exe = Some(node.exe_name.clone());
+                actions.config_changed = true;
+            }
+        });
 
         // Profile tag
         painter.text(
-            Pos2::new(r.left() + 10.0, r.top() + 49.0),
+            Pos2::new(r.left() + 10.0, r.bottom() - 12.0),
             Align2::LEFT_CENTER,
             format!("Профиль: {}", node.active_profile),
             FontId::proportional(10.0),
             pal.text_secondary,
         );
-
-        // Dual VU bars: captured process audio (OUT) and mixed virtual mic (IN)
-        let out_vu = snap.node_out_vu.get(&node.exe_name).copied().unwrap_or(0.0);
-        let in_vu = snap.node_in_vu.get(&node.exe_name).copied().unwrap_or(0.0);
-        let vu_in_rect = Rect::from_min_size(
-            Pos2::new(r.left() + 10.0, r.bottom() - 18.0),
-            Vec2::new((NODE_W - 28.0) * 0.5, 5.0),
-        );
-        let vu_out_rect = Rect::from_min_size(
-            Pos2::new(vu_in_rect.right() + 8.0, r.bottom() - 18.0),
-            Vec2::new((NODE_W - 28.0) * 0.5, 5.0),
-        );
-        draw_vu_bar(&painter, vu_in_rect, in_vu, pal.vu_bg);
-        draw_vu_bar(&painter, vu_out_rect, out_vu, pal.vu_bg);
 
         // Input & Output sockets
         let hover_in = pointer_pos
@@ -504,27 +586,197 @@ pub fn draw_node_graph(
         painter.circle_stroke(out_sock, SOCKET_RADIUS, Stroke::new(1.5_f32, pal.node_bg));
 
         // Interactions
+        let in_proc_slider = pointer_pos
+            .map(|mp| proc_slider_rect.contains(mp))
+            .unwrap_or(false);
         if primary_pressed && hover_out {
             state.dragging_wire_from = Some(NodeId::Process(node.exe_name.clone()));
             state.context_menu_node = None;
+            state.context_menu_cable = None;
         } else if primary_pressed
             && !hover_in
+            && !in_proc_slider
             && pointer_pos.map(|mp| r.contains(mp)).unwrap_or(false)
             && state.dragging_wire_from.is_none()
         {
-            state.dragging_node = Some(NodeId::Process(node.exe_name.clone()));
+            state.dragging_node = Some(DragTarget::Process(node.exe_name.clone()));
             state.drag_origin_mouse = pointer_pos.unwrap_or_default();
             state.drag_moved = false;
             state.context_menu_node = None;
+            state.context_menu_cable = None;
         }
 
         if secondary_clicked && pointer_pos.map(|mp| r.contains(mp)).unwrap_or(false) {
             open_ctx_for = Some((node.exe_name.clone(), pointer_pos.unwrap_or(r.center())));
         }
     }
+    if let Some(exe) = vol_changed_exe {
+        cfg.sync_node_to_profile_file(&exe);
+    }
+
+    // 4b. Draw Base Non-Deletable Virtual USB Microphone Nodes (Tunet Mic 1..4)
+    let mut clicked_mute_cable: Option<String> = None;
+    let mut open_cable_ctx_for: Option<(String, Pos2)> = None;
+
+    for cable in &cfg.cable_nodes {
+        let r = cable_rect_for(cable.pos);
+        let in_sock = Pos2::new(r.left(), r.center().y);
+
+        let using_usb = cable.device_id.is_none();
+        let usb_attached = snap
+            .usb_mic_attached_map
+            .get(&cable.cable_index)
+            .copied()
+            .unwrap_or(false);
+        let usb_streaming = snap
+            .usb_mic_streaming_map
+            .get(&cable.cable_index)
+            .copied()
+            .unwrap_or(false);
+        let resolved_dev = if using_usb {
+            None
+        } else {
+            resolve_cable_device_id(cable, &snap.render_devices)
+        };
+        let has_incoming = cfg.connections.iter().any(|c| c.to == cable.id);
+        let is_ready = if using_usb {
+            usb_attached
+        } else {
+            resolved_dev.is_some()
+        };
+
+        let border_col = if cable.muted_except_mic {
+            pal.border_muted
+        } else if has_incoming && is_ready {
+            pal.border_active
+        } else if is_ready {
+            pal.socket_in
+        } else {
+            pal.border_idle
+        };
+        let border_w = if cable.muted_except_mic { 2.6_f32 } else { 2.0_f32 };
+
+        painter.rect_filled(r, CornerRadius::same(8), pal.node_bg);
+        let header_rect = Rect::from_min_size(r.min, Vec2::new(CABLE_W, 24.0));
+        painter.rect_filled(
+            header_rect,
+            CornerRadius {
+                nw: 8,
+                ne: 8,
+                sw: 0,
+                se: 0,
+            },
+            pal.node_header_bg,
+        );
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(8),
+            Stroke::new(border_w, border_col),
+            egui::StrokeKind::Outside,
+        );
+
+        let dot_col = if is_ready {
+            Color32::from_rgb(34, 197, 94)
+        } else {
+            Color32::from_rgb(100, 116, 139)
+        };
+        painter.circle_filled(Pos2::new(r.left() + 12.0, r.top() + 12.0), 4.0, dot_col);
+        painter.text(
+            Pos2::new(r.left() + 22.0, r.top() + 12.0),
+            Align2::LEFT_CENTER,
+            &cable.label,
+            FontId::proportional(12.0),
+            pal.text_primary,
+        );
+
+        if cable.muted_except_mic {
+            let badge_rect = Rect::from_min_size(
+                Pos2::new(r.right() - 68.0, r.top() + 4.0),
+                Vec2::new(62.0, 16.0),
+            );
+            painter.rect_filled(badge_rect, CornerRadius::same(4), pal.border_muted);
+            painter.text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                "ТОЛЬКО МИК",
+                FontId::proportional(8.5),
+                Color32::WHITE,
+            );
+        }
+
+        let dev_subtitle: String = if using_usb {
+            if usb_streaming {
+                "USB-мик · идёт запись".to_string()
+            } else if usb_attached {
+                "USB-мик · подключён".to_string()
+            } else {
+                "USB-мик · не подключён".to_string()
+            }
+        } else {
+            resolved_dev
+                .as_ref()
+                .and_then(|id| snap.render_devices.iter().find(|d| &d.id == id))
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "Устройство не найдено".to_string())
+        };
+        let short_sub: String = if dev_subtitle.chars().count() > 22 {
+            format!("{}...", dev_subtitle.chars().take(19).collect::<String>())
+        } else {
+            dev_subtitle
+        };
+        painter.text(
+            Pos2::new(r.left() + 10.0, r.top() + 36.0),
+            Align2::LEFT_CENTER,
+            &short_sub,
+            FontId::proportional(10.0),
+            pal.text_secondary,
+        );
+
+        let in_vu = snap.node_in_vu.get(&cable.id).copied().unwrap_or(0.0);
+        let vu_rect = Rect::from_min_size(
+            Pos2::new(r.left() + 10.0, r.bottom() - 16.0),
+            Vec2::new(CABLE_W - 20.0, 6.0),
+        );
+        draw_vu_bar(&painter, vu_rect, in_vu, pal.vu_bg);
+
+        let hover_in = pointer_pos
+            .map(|mp| mp.distance(in_sock) <= SOCKET_RADIUS + 5.0)
+            .unwrap_or(false);
+        painter.circle_filled(
+            in_sock,
+            if hover_in {
+                SOCKET_RADIUS + 1.5
+            } else {
+                SOCKET_RADIUS
+            },
+            pal.socket_in,
+        );
+        painter.circle_stroke(in_sock, SOCKET_RADIUS, Stroke::new(1.5_f32, pal.node_bg));
+
+        if primary_pressed
+            && !hover_in
+            && pointer_pos.map(|mp| r.contains(mp)).unwrap_or(false)
+            && state.dragging_wire_from.is_none()
+        {
+            state.dragging_node = Some(DragTarget::Cable(cable.id.clone()));
+            state.drag_origin_mouse = pointer_pos.unwrap_or_default();
+            state.drag_moved = false;
+            state.context_menu_node = None;
+            state.context_menu_cable = None;
+        }
+        if secondary_clicked && pointer_pos.map(|mp| r.contains(mp)).unwrap_or(false) {
+            open_cable_ctx_for = Some((cable.id.clone(), pointer_pos.unwrap_or(r.center())));
+        }
+    }
 
     if let Some((exe, pos)) = open_ctx_for {
         state.context_menu_node = Some(exe);
+        state.context_menu_cable = None;
+        state.context_menu_pos = pos;
+    }
+    if let Some((cid, pos)) = open_cable_ctx_for {
+        state.context_menu_cable = Some(cid);
+        state.context_menu_node = None;
         state.context_menu_pos = pos;
     }
 
@@ -539,14 +791,20 @@ pub fn draw_node_graph(
             }
             if state.drag_moved && delta != Vec2::ZERO {
                 match drag_id {
-                    NodeId::PhysicalMic => {
+                    DragTarget::PhysicalMic => {
                         cfg.physical_mic_pos[0] += delta.x;
                         cfg.physical_mic_pos[1] += delta.y;
                     }
-                    NodeId::Process(exe) => {
+                    DragTarget::Process(exe) => {
                         if let Some(n) = cfg.nodes.iter_mut().find(|n| &n.exe_name == exe) {
                             n.pos[0] += delta.x;
                             n.pos[1] += delta.y;
+                        }
+                    }
+                    DragTarget::Cable(cid) => {
+                        if let Some(c) = cfg.cable_nodes.iter_mut().find(|c| &c.id == cid) {
+                            c.pos[0] += delta.x;
+                            c.pos[1] += delta.y;
                         }
                     }
                 }
@@ -554,8 +812,10 @@ pub fn draw_node_graph(
         }
         if primary_released {
             if !state.drag_moved {
-                if let NodeId::Process(exe) = drag_id {
-                    clicked_mute_exe = Some(exe.clone());
+                match drag_id {
+                    DragTarget::Process(exe) => clicked_mute_exe = Some(exe.clone()),
+                    DragTarget::Cable(cid) => clicked_mute_cable = Some(cid.clone()),
+                    DragTarget::PhysicalMic => {}
                 }
             } else {
                 actions.config_changed = true;
@@ -571,16 +831,22 @@ pub fn draw_node_graph(
         cfg.sync_node_to_profile_file(&exe);
         actions.config_changed = true;
     }
+    if let Some(cid) = clicked_mute_cable {
+        if let Some(c) = cfg.cable_nodes.iter_mut().find(|c| c.id == cid) {
+            c.muted_except_mic = !c.muted_except_mic;
+        }
+        actions.config_changed = true;
+    }
 
-    // 6. Handle wire drop onto an input socket
+    // 6. Handle wire drop onto an input socket (Process node OR Cable node)
     if primary_released {
         if let Some(from_id) = state.dragging_wire_from.take() {
             if let Some(mp) = pointer_pos {
+                let mut connected = false;
                 for node in &cfg.nodes {
                     let r = node_rect_for(node.pos);
                     let in_sock = Pos2::new(r.left(), r.center().y);
                     if mp.distance(in_sock) <= SOCKET_RADIUS + 14.0 {
-                        // Prevent self-connection & duplicates
                         let is_self = match &from_id {
                             NodeId::Process(src) => src == &node.exe_name,
                             NodeId::PhysicalMic => false,
@@ -599,16 +865,40 @@ pub fn draw_node_graph(
                             cfg.sync_node_to_profile_file(&target_exe);
                             actions.config_changed = true;
                         }
+                        connected = true;
                         break;
+                    }
+                }
+                if !connected {
+                    for cable in &cfg.cable_nodes {
+                        let r = cable_rect_for(cable.pos);
+                        let in_sock = Pos2::new(r.left(), r.center().y);
+                        if mp.distance(in_sock) <= SOCKET_RADIUS + 14.0 {
+                            let exists = cfg
+                                .connections
+                                .iter()
+                                .any(|c| c.from == from_id && c.to == cable.id);
+                            if !exists {
+                                cfg.connections.push(Connection {
+                                    from: from_id.clone(),
+                                    to: cable.id.clone(),
+                                    volume: 1.0,
+                                });
+                                actions.config_changed = true;
+                            }
+                            break;
+                        }
                     }
                 }
             }
         }
     }
 
-    // Close context menu if clicking empty canvas
-    if primary_pressed && canvas_resp.hovered() && state.dragging_node.is_none() {
+    // Close context menus ONLY when clicking strictly outside the menu rect (not on widgets inside it!)
+    if raw_primary_pressed && ctx_menu_open && !pointer_in_ctx_menu && !any_popup_open {
         state.context_menu_node = None;
+        state.context_menu_cable = None;
+        state.context_menu_rect = None;
     }
 
     // 7. RMB Context Menu Popup for a Process Node
@@ -619,23 +909,24 @@ pub fn draw_node_graph(
             state
                 .context_menu_pos
                 .x
-                .min(canvas_rect.right() - 275.0)
+                .min(canvas_rect.right() - 330.0)
                 .max(canvas_rect.left() + 8.0),
             state
                 .context_menu_pos
                 .y
-                .min(canvas_rect.bottom() - 280.0)
+                .min(canvas_rect.bottom() - 295.0)
                 .max(canvas_rect.top() + 8.0),
         );
 
-        egui::Area::new(egui::Id::new("node_context_menu"))
+        let area_resp = egui::Area::new(egui::Id::new("node_context_menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(menu_pos)
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style())
+                    .inner_margin(Margin::same(10))
                     .corner_radius(CornerRadius::same(8))
                     .show(ui, |ui| {
-                        ui.set_width(265.0);
+                        ui.set_width(310.0);
 
                         let Some(node_idx) = cfg.nodes.iter().position(|n| n.exe_name == ctx_exe)
                         else {
@@ -650,57 +941,17 @@ pub fn draw_node_graph(
                                     .small()
                                     .weak(),
                             );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("×").clicked() {
-                                    keep_open = false;
-                                }
-                            });
                         });
                         ui.separator();
 
-                        // Virtual Mic selector
-                        ui.label(egui::RichText::new("Виртуальный микрофон узла:").strong().small());
-                        let cur_dev = cfg.nodes[node_idx].virtual_mic_device_id.clone();
-                        let cur_label = cur_dev
-                            .as_ref()
-                            .and_then(|id| snap.render_devices.iter().find(|d| &d.id == id))
-                            .map(|d| d.name.clone())
-                            .unwrap_or_else(|| "Не выбран".to_string());
-
-                        egui::ComboBox::from_id_salt("ctx_vmic_combo")
-                            .selected_text(cur_label)
-                            .width(250.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(cur_dev.is_none(), "Не выбран")
-                                    .clicked()
-                                {
-                                    cfg.nodes[node_idx].virtual_mic_device_id = None;
-                                    cfg.sync_node_to_profile_file(&ctx_exe);
-                                    actions.config_changed = true;
-                                }
-                                for dev in &snap.render_devices {
-                                    let selected = cur_dev.as_deref() == Some(dev.id.as_str());
-                                    let label = if dev.is_sound_router_cable {
-                                        format!("★ {}", dev.name)
-                                    } else {
-                                        dev.name.clone()
-                                    };
-                                    if ui.selectable_label(selected, label).clicked() {
-                                        cfg.nodes[node_idx].virtual_mic_device_id =
-                                            Some(dev.id.clone());
-                                        cfg.sync_node_to_profile_file(&ctx_exe);
-                                        actions.config_changed = true;
-                                    }
-                                }
-                            });
-
+                        ui.label(egui::RichText::new("Громкость процесса:").strong().small());
+                        ui.horizontal(|ui| {
+                            if draw_db_slider(ui, &mut cfg.nodes[node_idx].volume) {
+                                cfg.sync_node_to_profile_file(&ctx_exe);
+                                actions.config_changed = true;
+                            }
+                        });
                         ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new("Громкость входящих источников:")
-                                .strong()
-                                .small(),
-                        );
 
                         let incoming_indices: Vec<usize> = cfg
                             .connections
@@ -710,13 +961,12 @@ pub fn draw_node_graph(
                             .map(|(i, _)| i)
                             .collect();
 
-                        if incoming_indices.is_empty() {
+                        if !incoming_indices.is_empty() {
                             ui.label(
-                                egui::RichText::new("Нет подключённых источников")
-                                    .small()
-                                    .weak(),
+                                egui::RichText::new("Подключённые источники:")
+                                    .strong()
+                                    .small(),
                             );
-                        } else {
                             let mut rm_conn = None;
                             for ci in incoming_indices {
                                 let src_label = match &cfg.connections[ci].from {
@@ -730,21 +980,14 @@ pub fn draw_node_graph(
                                 };
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new(src_label).small());
-                                    let mut pct = (cfg.connections[ci].volume * 100.0).round();
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut pct, 0.0..=200.0)
-                                                .suffix("%"),
-                                        )
-                                        .changed()
-                                    {
-                                        cfg.connections[ci].volume = (pct / 100.0).clamp(0.0, 2.0);
-                                        cfg.sync_node_to_profile_file(&ctx_exe);
-                                        actions.config_changed = true;
-                                    }
-                                    if ui.small_button("×").clicked() {
-                                        rm_conn = Some(ci);
-                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Отключить").clicked() {
+                                                rm_conn = Some(ci);
+                                            }
+                                        },
+                                    );
                                 });
                             }
                             if let Some(ci) = rm_conn {
@@ -752,6 +995,7 @@ pub fn draw_node_graph(
                                 cfg.sync_node_to_profile_file(&ctx_exe);
                                 actions.config_changed = true;
                             }
+                            ui.add_space(4.0);
                         }
 
                         ui.add_space(6.0);
@@ -851,6 +1095,8 @@ pub fn draw_node_graph(
                     });
             });
 
+        state.context_menu_rect = Some(area_resp.response.rect);
+
         if delete_node {
             cfg.nodes.retain(|n| n.exe_name != ctx_exe);
             cfg.connections.retain(|c| {
@@ -860,7 +1106,140 @@ pub fn draw_node_graph(
         }
         if !keep_open {
             state.context_menu_node = None;
+            state.context_menu_rect = None;
         }
+    }
+
+    // 7b. RMB Context Menu Popup for a Base Cable Node
+    if let Some(ctx_cable) = state.context_menu_cable.clone() {
+        let mut keep_open = true;
+        let menu_pos = Pos2::new(
+            state
+                .context_menu_pos
+                .x
+                .min(canvas_rect.right() - 330.0)
+                .max(canvas_rect.left() + 8.0),
+            state
+                .context_menu_pos
+                .y
+                .min(canvas_rect.bottom() - 240.0)
+                .max(canvas_rect.top() + 8.0),
+        );
+
+        let area_resp = egui::Area::new(egui::Id::new("cable_context_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu_pos)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(Margin::same(10))
+                    .corner_radius(CornerRadius::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(310.0);
+                        let Some(c_idx) = cfg.cable_nodes.iter().position(|c| c.id == ctx_cable)
+                        else {
+                            keep_open = false;
+                            return;
+                        };
+
+                        ui.strong(&cfg.cable_nodes[c_idx].label);
+                        ui.separator();
+
+                        ui.label(egui::RichText::new("Режим вывода:").strong().small());
+                        let cur_dev = cfg.cable_nodes[c_idx].device_id.clone();
+                        let cur_label = cur_dev
+                            .as_ref()
+                            .and_then(|id| snap.render_devices.iter().find(|d| &d.id == id))
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "Встроенный USB-микрофон".to_string());
+
+                        egui::ComboBox::from_id_salt("ctx_cable_dev_combo")
+                            .selected_text(cur_label)
+                            .width(290.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(cur_dev.is_none(), "Встроенный USB-микрофон")
+                                    .clicked()
+                                {
+                                    cfg.cable_nodes[c_idx].device_id = None;
+                                    actions.config_changed = true;
+                                }
+                                for dev in &snap.render_devices {
+                                    let selected = cur_dev.as_deref() == Some(dev.id.as_str());
+                                    let label = if dev.is_sound_router_cable {
+                                        format!("★ {}", dev.name)
+                                    } else {
+                                        dev.name.clone()
+                                    };
+                                    if ui.selectable_label(selected, label).clicked() {
+                                        cfg.cable_nodes[c_idx].device_id = Some(dev.id.clone());
+                                        actions.config_changed = true;
+                                    }
+                                }
+                            });
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("Подключённые источники:")
+                                .strong()
+                                .small(),
+                        );
+
+                        let incoming_indices: Vec<usize> = cfg
+                            .connections
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.to == ctx_cable)
+                            .map(|(i, _)| i)
+                            .collect();
+
+                        if incoming_indices.is_empty() {
+                            ui.label(
+                                egui::RichText::new("Нет подключённых источников")
+                                    .small()
+                                    .weak(),
+                            );
+                        } else {
+                            let mut rm_conn = None;
+                            for ci in incoming_indices {
+                                let src_label = match &cfg.connections[ci].from {
+                                    NodeId::PhysicalMic => "Физ. микрофон".to_string(),
+                                    NodeId::Process(src_exe) => cfg
+                                        .nodes
+                                        .iter()
+                                        .find(|n| &n.exe_name == src_exe)
+                                        .map(|n| n.display_name.clone())
+                                        .unwrap_or_else(|| src_exe.clone()),
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(src_label).small());
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Отключить").clicked() {
+                                                rm_conn = Some(ci);
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            if let Some(ci) = rm_conn {
+                                cfg.connections.remove(ci);
+                                actions.config_changed = true;
+                            }
+                        }
+                    });
+            });
+
+        state.context_menu_rect = Some(area_resp.response.rect);
+
+        if !keep_open {
+            state.context_menu_cable = None;
+            state.context_menu_rect = None;
+        }
+    }
+
+    if state.context_menu_node.is_none() && state.context_menu_cable.is_none() {
+        state.context_menu_rect = None;
     }
 
     actions

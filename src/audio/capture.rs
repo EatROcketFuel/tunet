@@ -1,5 +1,5 @@
 use crate::audio::devices::open_device_by_id;
-use crate::audio::ring::{compute_vu_level, convert_to_48k_stereo, AudioRing};
+use crate::audio::ring::{compute_vu_level, convert_to_48k_stereo, volume_to_gain, AudioRing};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -205,9 +205,10 @@ fn run_mic_loop(
                     );
 
                     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
-                    if (vol - 1.0).abs() > 0.001 {
+                    let gain = volume_to_gain(vol);
+                    if (gain - 1.0).abs() > 0.001 {
                         for s in &mut stereo_48k {
-                            *s *= vol;
+                            *s *= gain;
                         }
                     }
 
